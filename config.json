@@ -14,7 +14,7 @@
       "urls": [
         "https://www.3djake.ch/suche?keyword=Elegoo+PETG-CF"
       ],
-      "use_web_search": true
+      "use_web_search": false
     },
     {
       "id": "akkuschrauber_makita",
@@ -23,8 +23,12 @@
       "target_price": 130.00,
       "unit": "piece",
       "exclude_keywords": ["Defekt", "Gebraucht", "Koffer ohne"],
-      "urls": [],
-      "use_web_search": true
+      "urls": [
+        "https://www.toppreise.ch/s/Makita+DDF484Z",
+        "https://www.brack.ch/search?query=Makita+DDF484Z",
+        "https://www.preispirat.ch/?s=Makita"
+      ],
+      "use_web_search": false
     },
     {
       "id": "coca_cola",
@@ -32,9 +36,12 @@
       "query": "Coca Cola 1.5L",
       "target_price": 1.10,
       "unit": "l",
-      "exclude_keywords": ["Diet", "Light"],
-      "urls": [],
-      "use_web_search": true
+      "exclude_keywords": ["Zero", "Light"],
+      "urls": [
+        "https://www.lidl.ch/q/search?q=Coca+Cola",
+        "https://www.preispirat.ch/?s=Coca+Cola"
+      ],
+      "use_web_search": false
     }
   ]
 }
