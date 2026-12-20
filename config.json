@@ -42,6 +42,34 @@
         "https://www.preispirat.ch/?s=Coca+Cola"
       ],
       "use_web_search": false
+    },
+    {
+      "id": "knutwiler_schnitzwasser",
+      "name": "Knutwiler Schnitzwasser",
+      "query": "Knutwiler Schnitzwasser",
+      "target_price": 1.50,
+      "unit": "l",
+      "exclude_keywords": [],
+      "urls": [
+        "https://www.toppreise.ch/s/Knutwiler+Schnitzwasser",
+        "https://www.brack.ch/search?query=Knutwiler+Schnitzwasser",
+        "https://www.lidl.ch/q/search?query=Knutwiler+Schnitzwasser"
+      ],
+      "use_web_search": false
+    },
+    {
+      "id": "knutwiler_himbeerwasser",
+      "name": "Knutwiler Himbeerwasser",
+      "query": "Knutwiler Himbeerwasser",
+      "target_price": 1.50,
+      "unit": "l",
+      "exclude_keywords": [],
+      "urls": [
+        "https://www.toppreise.ch/s/Knutwiler+Himbeerwasser",
+        "https://www.brack.ch/search?query=Knutwiler+Himbeerwasser",
+        "https://www.lidl.ch/q/search?query=Knutwiler+Himbeerwasser"
+      ],
+      "use_web_search": false
     }
   ]
 }
