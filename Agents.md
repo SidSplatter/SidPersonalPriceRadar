@@ -85,18 +85,18 @@ Logs prüfen: ssh raspi-preisagent "journalctl -u <SERVICE_NAME> -n 30 --no-page
 [x] Git-Repository lokal auf dem Laptop angelegt
 [x] SQLite-Schema definiert
 [x] Telegram-Bot für Benachrichtigungen getestet
+[x] systemd-Timer einrichten (2× täglich: 08:00 und 16:00) — Units im Repo unter `systemd/`
 
 ---
 
 ## 8. Offene Ideen & nächste Schritte
 [ ] Datenmodell/Konfiguration für beliebige Produktkategorien und Suchbegriffe festziehen
-[ ] systemd-Timer ein richten
 [ ] Parser/Module für Angebotsprospekte (Quelle A) anbinden
 [ ] Scraper/Abfragen für feste Shops (Quelle B) anbinden
 [ ] Preisnormalisierung & Deduplizierung in SQLite umsetzen
 [ ] Benachrichtigungslogik (z. B. Telegram bei neuem Tiefpreis / Schwellenwert)
 [ ] Fehlerbehandlung, Logging und Retry-Logik für Netzwerkfehler
-[ ] Alles bisherige funktionier, als Version 1.0.0 einen Meilenstein erreicht.
+[ ] Alles bisherige funktioniert, als Version 1.0.0 einen Meilenstein erreicht.
 
 ---
 
@@ -105,6 +105,9 @@ Logs prüfen: ssh raspi-preisagent "journalctl -u <SERVICE_NAME> -n 30 --no-page
 ```text
 /opt/price-agent/
 ├── venv/           # Isolierte Python-Umgebung
+├── systemd/        # systemd-Units (Repo-Vorlagen)
+│   ├── price-agent.service
+│   └── price-agent.timer
 ├── main.py         # Hauptskript (Fetcher, LLM-Extraktion, SQLite, Telegram)
 ├── config.json     # Generische Watchlist (Suchbegriffe, Zielpreise, Einheiten, URLs)
 ├── prices.db       # SQLite-Datenbank (Tabellen: price_history, sent_alerts)

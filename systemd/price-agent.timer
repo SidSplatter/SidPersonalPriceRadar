@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Price Radar Agent twice daily (08:00, 16:00)
+
+[Timer]
+OnCalendar=*-*-* 08:00:00
+OnCalendar=*-*-* 16:00:00
+Persistent=true
+Unit=price-agent.service
+
+[Install]
+WantedBy=timers.target
