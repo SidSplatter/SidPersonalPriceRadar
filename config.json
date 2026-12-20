@@ -1,0 +1,40 @@
+{
+  "settings": {
+    "alert_cooldown_days": 7,
+    "llm_model": "gemini-3.5-flash-lite"
+  },
+  "watches": [
+    {
+      "id": "petg_filament",
+      "name": "PETG-CF Filament 1kg",
+      "query": "Elegoo PETG-CF 1.75mm",
+      "target_price": 22.00,
+      "unit": "kg",
+      "exclude_keywords": ["Refill", "250g"],
+      "urls": [
+        "https://www.3djake.ch/suche?keyword=Elegoo+PETG-CF"
+      ],
+      "use_web_search": true
+    },
+    {
+      "id": "akkuschrauber_makita",
+      "name": "Makita 18V Akkuschrauber",
+      "query": "Makita DDF484Z",
+      "target_price": 130.00,
+      "unit": "piece",
+      "exclude_keywords": ["Defekt", "Gebraucht", "Koffer ohne"],
+      "urls": [],
+      "use_web_search": true
+    },
+    {
+      "id": "coca_cola",
+      "name": "Coca-Cola Aktion",
+      "query": "Coca Cola 1.5L",
+      "target_price": 1.10,
+      "unit": "l",
+      "exclude_keywords": ["Diet", "Light"],
+      "urls": [],
+      "use_web_search": true
+    }
+  ]
+}

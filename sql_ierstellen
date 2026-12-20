@@ -1,0 +1,30 @@
+cd /opt/price-agent
+
+# Datenbank mit Schema initialisieren
+sqlite3 prices.db << 'EOF'
+CREATE TABLE IF NOT EXISTS price_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    watch_id TEXT NOT NULL,
+    shop TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    price_chf REAL NOT NULL,
+    quantity_value REAL DEFAULT 1.0,
+    quantity_unit TEXT DEFAULT 'piece',
+    normalized_price REAL NOT NULL,
+    normalized_unit TEXT NOT NULL,
+    url TEXT,
+    fetched_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS sent_alerts (
+    offer_hash TEXT PRIMARY KEY,
+    watch_id TEXT NOT NULL,
+    shop TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    price_chf REAL NOT NULL,
+    last_notified_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_history_watch_date
+    ON price_history (watch_id, fetched_at);
+    
