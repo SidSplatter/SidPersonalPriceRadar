@@ -265,7 +265,8 @@ def main() -> None:
         # Modul 1: Direkte URLs
         for url in watch.get("urls", []):
             offers.extend(extract_from_url(client, model, watch, url))
-            time.sleep(4)
+            time.sleep(10)
+
         # Modul 2: Generische Web-Suche
         if watch.get("use_web_search", False):
             offers.extend(search_web_ch(client, model, watch))
@@ -353,3 +354,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
