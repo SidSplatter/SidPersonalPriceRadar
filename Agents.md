@@ -11,7 +11,7 @@ Ein leichtgewichtiger, generischer Preis- und Angebots-Agent für die Schweiz (C
 **Harte Rahmenbedingungen:**
 * **Hardware:** Raspberry Pi 3 B+ (1 GB RAM, ARMv8 64-bit).
 * **Kosten:** 100 % kostenloser Betrieb (ausschliesslich Gemini Free Tier, keine kostenpflichtigen Search-APIs).
-* **Kein Dauer-Loop:** Ausführung erfolgt über `systemd`-Timer (`Type=oneshot`), damit zwischen den Läufen 0 MB RAM belegt werden.
+* **Kein Dauer-Loop für Preis-Checks:** Die Preissuche läuft über `systemd`-Timer (`Type=oneshot`), damit zwischen den Läufen 0 MB RAM belegt werden. Ausnahme: der optionale Telegram-Bot-Listener (`bot_listener.py`) läuft als leichter Long-Polling-Dienst (nur `httpx`).
 * **Kein Headless-Browser & kein lokales LLM:** Tools wie Playwright, Selenium oder Puppeteer sowie lokale LLMs sind wegen des 1-GB-RAM-Limits strikt ausgeschlossen.
 
 ---
@@ -24,8 +24,9 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
 2. **Pre-Filter (Pi):** Extrahiert `<script type="application/ld+json">` und entfernt via `BeautifulSoup4` Skripte, Styles, Navigation, Footer und SVGs. Reduziert HTML auf max. 25'000 Zeichen Reintext.
 3. **Extraktion (Cloud-LLM):** `gemini-3.5-flash-lite` (über `google-genai`) extrahiert Angebote strikt typisiert in ein Pydantic-Schema (`OfferList` → `ExtractedOffer`: `shop`, `product_name`, `price_chf`, `quantity_value`, `quantity_unit`, `url`).
 4. **Normierung & Filter (Pi):** Preisberechnungen (`CHF/kg`, `CHF/l`, `CHF/Stück`) erfolgen **ausschliesslich in Python** (`normalize_price`), niemals durch das LLM. `exclude_keywords` filtern Fehltreffer aus.
-5. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft.
+5. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft. Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert).
 6. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API.
+7. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`. Während einer laufenden Suche werden weitere Befehle abgewiesen.
 
 ---
 
@@ -72,11 +73,15 @@ Lokal: Syntax-/Unit-Tests ausführen (falls vorhanden).
 
 Auf dem Raspi:
 
-ssh raspi-preisagent "<VENV_PYTHON> -m py_compile <geaenderte_datei>.py"
+ssh raspi-preisagent "/opt/price-agent/venv/bin/python -m py_compile /opt/price-agent/<geaenderte_datei>.py"
 
 Bei Service-/Timer-Änderungen: ssh raspi-preisagent "systemctl status <SERVICE_NAME>"
 
 Logs prüfen: ssh raspi-preisagent "journalctl -u <SERVICE_NAME> -n 30 --no-pager"
+
+Bot-Listener prüfen:
+ssh raspi-preisagent "systemctl status price-agent-bot.service --no-pager -l"
+ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 
 ---
 
@@ -107,8 +112,10 @@ Logs prüfen: ssh raspi-preisagent "journalctl -u <SERVICE_NAME> -n 30 --no-page
 ├── venv/           # Isolierte Python-Umgebung
 ├── systemd/        # systemd-Units (Repo-Vorlagen)
 │   ├── price-agent.service
-│   └── price-agent.timer
+│   ├── price-agent.timer
+│   └── price-agent-bot.service
 ├── main.py         # Hauptskript (Fetcher, LLM-Extraktion, SQLite, Telegram)
+├── bot_listener.py # Telegram-Long-Polling für /search und /searchnew
 ├── config.json     # Generische Watchlist (Suchbegriffe, Zielpreise, Einheiten, URLs)
 ├── prices.db       # SQLite-Datenbank (Tabellen: price_history, sent_alerts)
 └── .env            # Zugangsdaten (chmod 600): GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID

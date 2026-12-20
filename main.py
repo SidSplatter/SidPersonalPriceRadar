@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import hashlib
 import html
 import json
@@ -235,6 +236,15 @@ def send_telegram(token: str, chat_id: str, text_html: str) -> bool:
 
 # --- Hauptablauf ---
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Price Radar Agent")
+    parser.add_argument(
+        "--ignore-cooldown",
+        action="store_true",
+        help="Anti-Spam-Prüfung überspringen und Treffer erneut senden.",
+    )
+    args = parser.parse_args()
+    ignore_cooldown = args.ignore_cooldown
+
     load_env(ENV_PATH)
 
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -311,18 +321,19 @@ def main() -> None:
 
             # Anti-Spam-Prüfung (SQLite)
             offer_hash = make_offer_hash(offer.shop, offer.product_name, offer.price_chf)
-            row = conn.execute(
-                """
-                SELECT 1 FROM sent_alerts
-                WHERE offer_hash = ?
-                  AND last_notified_at >= datetime('now', ?)
-                """,
-                (offer_hash, f"-{cooldown_days} days"),
-            ).fetchone()
+            if not ignore_cooldown:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM sent_alerts
+                    WHERE offer_hash = ?
+                      AND last_notified_at >= datetime('now', ?)
+                    """,
+                    (offer_hash, f"-{cooldown_days} days"),
+                ).fetchone()
 
-            if row:
-                log.info("[%s] Bereits gemeldet (Cooldown): %s", watch_id, offer.product_name)
-                continue
+                if row:
+                    log.info("[%s] Bereits gemeldet (Cooldown): %s", watch_id, offer.product_name)
+                    continue
 
             # Telegram-Nachricht senden
             unit_label = {"piece": "Stk.", "kg": "kg", "l": "L"}.get(target_unit, target_unit)

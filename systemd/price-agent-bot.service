@@ -1,0 +1,18 @@
+[Unit]
+Description=Price Radar Telegram Bot Listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/price-agent
+ExecStart=/opt/price-agent/venv/bin/python /opt/price-agent/bot_listener.py
+EnvironmentFile=-/opt/price-agent/.env
+User=root
+Group=root
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
