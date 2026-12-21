@@ -27,7 +27,7 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
 5. **Normierung & Filter (Pi):** Preisberechnungen (`CHF/kg`, `CHF/l`, `CHF/m`, `CHF/Stück`) erfolgen **ausschliesslich in Python** (`normalize_price`), niemals durch das LLM. `include_keywords` (mit `include_match_mode: all|any`), `exclude_keywords`, `min_price` und `enabled` werden in Python ausgewertet. Kategorie-Defaults (`categories.*.sources`/`grocery_stores`) werden pro Watch vererbt; explizite Watch-Listen überschreiben. Transiente Gemini-503/Serverfehler werden in `extract_from_url()` bis 3× mit Backoff (3s/6s) wiederholt.
 6. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft (Shop/Produktname werden dafür alphanumerisch normalisiert). Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert). Alte `price_history`-Einträge werden automatisch nach `history_retention_days` bereinigt. Pro Lauf/Quelle werden Statusdaten in `run_history` und `source_status` gespeichert.
 7. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API. Treffer werden pro Watch gebündelt (sortiert nach normiertem Preis), mit historischem Tiefstpreis-Hinweis (`🔥 Neuer Tiefstpreis!`) bei neuem Rekord. `sent_alerts` wird erst nach erfolgreichem Versand aktualisiert; lange Nachrichten werden am 4096-Zeichen-Limit sauber gesplittet. Bei komplettem Quellen-Ausfall sendet `main.py` eine ⚠️ Quellen-Warnung (24h-Cooldown pro Quelle).
-8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`, `/status` liest Lauf-/Quellenstatus direkt aus `prices.db`. Während einer laufenden Suche werden weitere Suchbefehle abgewiesen.
+8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`, `/status` liest Lauf-/Quellenstatus direkt aus `prices.db`. `/add <Freitext>` parst per Gemini (`gemini-3.5-flash-lite`) einen Watch-Draft (mit Vorschau/Inline-Buttons), `/addguide` führt deterministisch durch Kategorie/Name/Preis/Einheit. `/list` zeigt aktive Watches (Config+Custom), `/remove` entfernt Einträge aus `custom_watches.json` per Inline-Button. Alle Befehle/Callbacks sind auf `TELEGRAM_CHAT_ID` beschränkt; während einer laufenden Suche werden weitere Suchbefehle abgewiesen.
 
 ---
 
@@ -59,6 +59,7 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
      --exclude '*.db' --exclude 'data/' \
      --exclude '.env' --exclude 'logs/' \
      --exclude 'mcp-groceries/' --exclude 'node_modules/' \
+     --exclude 'custom_watches.json' \
      ./ raspi-preisagent:/opt/price-agent/
    ```
 
@@ -124,6 +125,7 @@ ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 ├── grocery_mcp.py  # MCP-Bridge zu swissgroceries-mcp (Quelle A)
 ├── bot_listener.py # Telegram-Long-Polling für /search und /searchnew
 ├── config.json     # Konfiguration Schema v2 (sources + categories + watches)
+├── custom_watches.json # Optional: per Telegram hinzugefügte Watches (gemerged)
 ├── prices.db       # SQLite-Datenbank (Tabellen: price_history, sent_alerts)
 └── .env            # Zugangsdaten (chmod 600): GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 

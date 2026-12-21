@@ -2,11 +2,13 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -14,9 +16,11 @@ BASE_DIR = Path("/opt/price-agent")
 ENV_PATH = BASE_DIR / ".env"
 DB_PATH = BASE_DIR / "prices.db"
 CONFIG_PATH = BASE_DIR / "config.json"
+CUSTOM_WATCHES_PATH = BASE_DIR / "custom_watches.json"
 VENV_PYTHON = str(BASE_DIR / "venv" / "bin" / "python")
 MAIN_PY = str(BASE_DIR / "main.py")
 POLL_TIMEOUT = 30
+GUIDE_TIMEOUT_S = 10 * 60
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,6 +28,8 @@ logging.basicConfig(
 )
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("price-agent-bot")
+
+USER_STATE: dict[str, dict[str, Any]] = {}
 
 
 def load_env(path: Path) -> None:
@@ -39,7 +45,7 @@ def load_env(path: Path) -> None:
 
 def tg_api(token: str, method: str, payload: dict) -> dict:
     url = f"https://api.telegram.org/bot{token}/{method}"
-    resp = httpx.post(url, json=payload, timeout=POLL_TIMEOUT + 15)
+    resp = httpx.post(url, json=payload, timeout=POLL_TIMEOUT + 20)
     resp.raise_for_status()
     data = resp.json()
     if not data.get("ok"):
@@ -47,15 +53,34 @@ def tg_api(token: str, method: str, payload: dict) -> dict:
     return data
 
 
-def send_message(token: str, chat_id: str, text: str) -> None:
+def send_message(token: str, chat_id: str, text: str, **extra: Any) -> dict:
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    payload.update(extra)
     try:
-        tg_api(
-            token,
-            "sendMessage",
-            {"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
-        )
+        return tg_api(token, "sendMessage", payload)
     except Exception as exc:
         log.error("Telegram sendMessage fehlgeschlagen: %s", exc)
+        return {}
+
+
+def edit_message_text(token: str, chat_id: str, message_id: int, text: str, **extra: Any) -> None:
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text, "disable_web_page_preview": True}
+    payload.update(extra)
+    try:
+        tg_api(token, "editMessageText", payload)
+    except Exception as exc:
+        log.warning("editMessageText fehlgeschlagen: %s", exc)
+
+
+def answer_callback(token: str, callback_query_id: str, text: str = "", show_alert: bool = False) -> None:
+    try:
+        tg_api(token, "answerCallbackQuery", {
+            "callback_query_id": callback_query_id,
+            "text": text[:200],
+            "show_alert": show_alert,
+        })
+    except Exception as exc:
+        log.warning("answerCallbackQuery fehlgeschlagen: %s", exc)
 
 
 def is_command(text: str, command: str) -> bool:
@@ -63,13 +88,620 @@ def is_command(text: str, command: str) -> bool:
     return text == command or text.startswith(command + "@")
 
 
-def load_active_watch_count() -> int:
+def command_args(text: str, command: str) -> str:
+    t = (text or "").strip()
+    if t == command or t.startswith(command + "@"):
+        # remove command token
+        parts = t.split(None, 1)
+        return parts[1].strip() if len(parts) > 1 else ""
+    return ""
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        return {}
+    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def load_categories() -> dict[str, dict]:
+    cfg = load_config()
+    cats = cfg.get("categories") or {}
+    return cats if isinstance(cats, dict) else {}
+
+
+def load_all_watches() -> list[dict]:
+    cfg = load_config()
+    watches = list(cfg.get("watches") or [])
+    custom = load_custom_watches()
+    by_id = {w.get("id"): i for i, w in enumerate(watches) if isinstance(w, dict) and w.get("id")}
+    for cw in custom:
+        cid = cw.get("id")
+        if cid and cid in by_id:
+            watches[by_id[cid]] = cw
+        else:
+            watches.append(cw)
+    return [w for w in watches if isinstance(w, dict)]
+
+
+def load_custom_watches() -> list[dict]:
+    if not CUSTOM_WATCHES_PATH.exists():
+        return []
     try:
-        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        watches = cfg.get("watches", [])
-        return sum(1 for w in watches if w.get("enabled", True))
+        raw = json.loads(CUSTOM_WATCHES_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            items = raw.get("watches") or []
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            items = []
+        return [w for w in items if isinstance(w, dict)]
+    except Exception as exc:
+        log.error("custom_watches.json lesen fehlgeschlagen: %s", exc)
+        return []
+
+
+def save_custom_watches_atomic(watches: list[dict]) -> None:
+    CUSTOM_WATCHES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CUSTOM_WATCHES_PATH.with_suffix(".json.tmp")
+    payload = {"watches": watches}
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, CUSTOM_WATCHES_PATH)
+
+
+def slugify(text: str) -> str:
+    s = (text or "").lower().strip()
+    s = re.sub(r"[^a-z0-9]+", "_", s)
+    s = re.sub(r"_+", "_", s).strip("_")
+    return s[:50] or f"watch_{int(time.time())}"
+
+
+def unique_watch_id(base: str, existing_ids: set[str]) -> str:
+    base = slugify(base)
+    cid = base
+    n = 2
+    while cid in existing_ids:
+        cid = f"{base}_{n}"
+        n += 1
+    return cid
+
+
+def guess_keywords(name: str) -> list[str]:
+    words = re.findall(r"[A-Za-zÀ-ÿ0-9]+", name or "")
+    stop = {"der", "die", "das", "mit", "und", "ohne", "für", "the", "a", "an"}
+    out = []
+    seen = set()
+    for w in words:
+        if len(w) < 3:
+            continue
+        lw = w.lower()
+        if lw in stop or lw in seen:
+            continue
+        seen.add(lw)
+        out.append(w)
+    return out[:4] or [name.strip()] if name.strip() else []
+
+
+def parse_price(text: str) -> float | None:
+    t = (text or "").strip().replace("CHF", "").replace("chf", "").replace(" ", "")
+    t = t.replace("'", "")
+    if "," in t and "." in t:
+        # assume comma decimal when last separator is comma
+        if t.rfind(",") > t.rfind("."):
+            t = t.replace(".", "").replace(",", ".")
+        else:
+            t = t.replace(",", "")
+    else:
+        t = t.replace(",", ".")
+    m = re.search(r"-?\d+(?:\.\d+)?", t)
+    if not m:
+        return None
+    try:
+        val = float(m.group(0))
     except Exception:
-        return 0
+        return None
+    return val if val > 0 else None
+
+
+def get_category_defaults(category: str) -> dict[str, Any]:
+    cats = load_categories()
+    key = (category or "").strip().lower()
+    cat = cats.get(key)
+    if cat is None:
+        for k, v in cats.items():
+            if k.strip().lower() == key:
+                cat = v
+                break
+    if not isinstance(cat, dict):
+        return {"sources": [], "grocery_stores": []}
+    sources = cat.get("sources") or []
+    grocery = cat.get("grocery_stores") or []
+    return {"sources": list(sources), "grocery_stores": list(grocery)}
+
+
+def format_watch_preview(watch: dict, title: str = "Vorschau") -> str:
+    cat = watch.get("category", "general")
+    defaults = get_category_defaults(cat)
+    sources = watch.get("sources") if watch.get("sources") is not None else defaults["sources"]
+    grocery = watch.get("grocery_stores") if watch.get("grocery_stores") is not None else defaults["grocery_stores"]
+    lines = [
+        f"🧾 {title}",
+        f"Name: {watch.get('name','')}",
+        f"ID: {watch.get('id','')}",
+        f"Kategorie: {cat}",
+        f"Zielpreis: CHF {float(watch.get('target_price',0)):.2f} / {watch.get('unit','')}",
+        f"Min-Preis: CHF {float(watch.get('min_price',0)):.2f}",
+        f"Keywords: {', '.join(watch.get('include_keywords') or []) or '-'}",
+        f"Shops: {', '.join(sources) or '-'}",
+        f"Discounter/MCP: {', '.join(grocery) or '-'}",
+    ]
+    return "\n".join(lines)
+
+
+def make_inline_keyboard(rows: list[list[dict[str, str]]]) -> dict:
+    return {"inline_keyboard": rows}
+
+
+def clear_state(user_id: str) -> None:
+    USER_STATE.pop(str(user_id), None)
+
+
+def get_state(user_id: str) -> dict | None:
+    st = USER_STATE.get(str(user_id))
+    if not st:
+        return None
+    if st.get("expires_at", 0) < time.time():
+        USER_STATE.pop(str(user_id), None)
+        return None
+    return st
+
+
+def set_state(user_id: str, state: dict) -> None:
+    state["expires_at"] = time.time() + GUIDE_TIMEOUT_S
+    USER_STATE[str(user_id)] = state
+
+
+def save_watch_and_confirm(token: str, chat_id: str, message_id: int | None, watch: dict) -> None:
+    # validate via models + merged config
+    from models import WatchItem, AppConfig
+    watch_obj = WatchItem.model_validate(watch)
+    custom = load_custom_watches()
+    existing_ids = {w.get("id") for w in load_all_watches() if w.get("id")}
+    by_id = {w.get("id"): i for i, w in enumerate(custom) if w.get("id")}
+    candidate = json.loads(watch_obj.model_dump_json())
+    if watch_obj.id in by_id:
+        custom[by_id[watch_obj.id]] = candidate
+    else:
+        # if collides with config watch id, make unique
+        config_ids = {w.get("id") for w in (load_config().get("watches") or []) if isinstance(w, dict)}
+        if watch_obj.id in config_ids:
+            candidate["id"] = unique_watch_id(watch_obj.id, existing_ids)
+            WatchItem.model_validate(candidate)
+        custom.append(candidate)
+
+    # validate merged config (categories/sources resolution etc.)
+    merged_cfg = load_config()
+    base = list(merged_cfg.get("watches") or [])
+    by = {w.get("id"): i for i, w in enumerate(base) if isinstance(w, dict) and w.get("id")}
+    for cw in custom:
+        cid = cw.get("id")
+        if cid and cid in by:
+            base[by[cid]] = cw
+        else:
+            base.append(cw)
+    merged_cfg["watches"] = base
+    AppConfig.model_validate(merged_cfg)
+
+    save_custom_watches_atomic(custom)
+
+    text = "✅ Watch gespeichert:\n" + format_watch_preview(candidate, title="Gespeichert")
+    if message_id:
+        edit_message_text(token, chat_id, message_id, text)
+    else:
+        send_message(token, chat_id, text)
+
+
+def build_add_preview_keyboard() -> dict:
+    return make_inline_keyboard([
+        [{"text": "✅ Speichern", "callback_data": "add:save"}, {"text": "🧭 Geführt (/addguide)", "callback_data": "add:guide"}],
+        [{"text": "❌ Abbrechen", "callback_data": "add:cancel"}],
+    ])
+
+
+def build_guide_category_keyboard() -> dict:
+    cats = load_categories()
+    keys = list(cats.keys())
+    if not keys:
+        keys = ["nahrung", "werkzeug", "3d-druck"]
+    rows = []
+    row = []
+    for k in keys:
+        row.append({"text": k, "callback_data": f"ag:cat:{k[:40]}"})
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "❌ Abbrechen", "callback_data": "ag:cancel"}])
+    return make_inline_keyboard(rows)
+
+
+def build_unit_keyboard() -> dict:
+    return make_inline_keyboard([
+        [{"text": "Stück (piece)", "callback_data": "ag:unit:piece"}, {"text": "kg", "callback_data": "ag:unit:kg"}],
+        [{"text": "Liter (l)", "callback_data": "ag:unit:l"}, {"text": "Meter (m)", "callback_data": "ag:unit:m"}],
+        [{"text": "❌ Abbrechen", "callback_data": "ag:cancel"}],
+    ])
+
+
+def build_guide_confirm_keyboard() -> dict:
+    return make_inline_keyboard([
+        [{"text": "✅ Speichern", "callback_data": "ag:save"}, {"text": "❌ Abbrechen", "callback_data": "ag:cancel"}],
+    ])
+
+
+def start_addguide(token: str, chat_id: str, user_id: str) -> None:
+    set_state(user_id, {"mode": "addguide", "step": "category", "data": {}})
+    send_message(token, chat_id, "🧭 Neues Produkt (Schritt 1/4)\nKategorie wählen:", reply_markup=json.dumps(build_guide_category_keyboard()))
+
+
+def handle_add_command(token: str, chat_id: str, user_id: str, text: str) -> None:
+    freetext = command_args(text, "/add")
+    if not freetext:
+        send_message(
+            token,
+            chat_id,
+            "Nutze: /add <Produkttext>\nBeispiel: /add Ovomaltine 500g max 5.50\nOder nutze den geführten Assistenten:",
+            reply_markup=json.dumps(make_inline_keyboard([[{"text": "🧭 /addguide starten", "callback_data": "add:guide"}]])),
+        )
+        return
+    try:
+        draft = parse_add_with_gemini(freetext)
+    except Exception as exc:
+        log.warning("/add Gemini-Parsing fehlgeschlagen: %s", exc)
+        send_message(
+            token,
+            chat_id,
+            "Konnte den Text nicht automatisch verstehen. Bitte /addguide nutzen:",
+            reply_markup=json.dumps(make_inline_keyboard([[{"text": "🧭 /addguide starten", "callback_data": "add:guide"}]])),
+        )
+        return
+
+    set_state(user_id, {"mode": "add_preview", "draft": draft})
+    send_message(token, chat_id, format_watch_preview(draft, title="Vorschau (/add)"), reply_markup=json.dumps(build_add_preview_keyboard()))
+
+
+def parse_add_with_gemini(freetext: str) -> dict:
+    from google import genai
+    from google.genai import types
+    from pydantic import BaseModel, Field
+    from typing import Literal
+
+    class AddDraft(BaseModel):
+        name: str
+        query: str
+        category: str
+        target_price: float
+        min_price: float = 0.0
+        unit: Literal["piece", "kg", "l", "m"]
+        include_keywords: list[str] = Field(default_factory=list)
+
+    cats = list(load_categories().keys())
+    prompt = (
+        "Extrahiere aus diesem Wunsch einen Produkt-Watch-Eintrag für einen Schweizer Preis-Agenten. "
+        "Antworte nur als JSON passend zum Schema. "
+        f"Gültige Kategorien: {cats}. Wenn unklar, waehle die passendste Kategorie. "
+        "include_keywords sollen kurz und sinnvoll sein.\n\n"
+        f"Text: {freetext}"
+    )
+    client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    resp = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=AddDraft,
+            temperature=0.0,
+        ),
+    )
+    draft = AddDraft.model_validate_json(resp.text).model_dump()
+    if float(draft.get("target_price", 0)) <= 0:
+        raise ValueError("target_price muss > 0 sein")
+    if float(draft.get("min_price", 0)) < 0:
+        draft["min_price"] = 0.0
+    # normalize
+    draft["category"] = str(draft["category"]).strip().lower()
+    if cats and draft["category"] not in cats:
+        # case-insensitive map
+        low = {c.lower(): c for c in cats}
+        draft["category"] = low.get(draft["category"].lower(), cats[0])
+    name = draft["name"].strip() or freetext.strip()[:60]
+    draft["name"] = name
+    draft["query"] = (draft.get("query") or name).strip()
+    existing_ids = {w.get("id") for w in load_all_watches() if w.get("id")}
+    draft["id"] = unique_watch_id(name, existing_ids)
+    draft["include_match_mode"] = "all"
+    draft.setdefault("exclude_keywords", [])
+    draft.setdefault("llm_hint", "")
+    draft.setdefault("sources", None)
+    draft.setdefault("grocery_stores", None)
+    draft.setdefault("extra_urls", [])
+    draft.setdefault("search_query", None)
+    draft.setdefault("use_web_search", False)
+    draft.setdefault("enabled", True)
+    return draft
+
+
+def handle_list_command(token: str, chat_id: str) -> None:
+    watches = load_all_watches()
+    if not watches:
+        send_message(token, chat_id, "Keine Watches gefunden.")
+        return
+    grouped: dict[str, list[dict]] = {}
+    for w in watches:
+        cat = str(w.get("category", "general"))
+        grouped.setdefault(cat, []).append(w)
+    lines = ["📋 Aktive Watches"]
+    for cat in sorted(grouped.keys()):
+        lines.append("")
+        lines.append(f"[{cat}]")
+        for w in grouped[cat]:
+            name = w.get("name", w.get("id", "?"))
+            tp = w.get("target_price")
+            unit = w.get("unit", "")
+            try:
+                tp_s = f"CHF {float(tp):.2f}/{unit}"
+            except Exception:
+                tp_s = f"CHF ?/{unit}"
+            lines.append(f"• {name} — {tp_s} ({w.get('id')})")
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3897] + "..."
+    send_message(token, chat_id, text)
+
+
+def handle_remove_command(token: str, chat_id: str, user_id: str) -> None:
+    custom = load_custom_watches()
+    if not custom:
+        send_message(token, chat_id, "Keine custom watches in custom_watches.json vorhanden.")
+        return
+    rows = []
+    for idx, w in enumerate(custom[:40]):
+        label = (w.get("name") or w.get("id") or f"#{idx+1}")[:40]
+        rows.append([{"text": f"🗑 {label}", "callback_data": f"rm:{idx}"}])
+    rows.append([{"text": "❌ Abbrechen", "callback_data": "rm:cancel"}])
+    set_state(user_id, {"mode": "remove", "ids": [w.get("id") for w in custom]})
+    send_message(token, chat_id, "Welche custom Watch entfernen?", reply_markup=json.dumps(make_inline_keyboard(rows)))
+
+
+def handle_callback(token: str, chat_id: str, user_id: str, callback: dict) -> None:
+    cb_id = callback.get("id")
+    data = (callback.get("data") or "").strip()
+    msg = callback.get("message") or {}
+    message_id = msg.get("message_id")
+    state = get_state(user_id)
+
+    # ADD preview actions
+    if data == "add:cancel":
+        clear_state(user_id)
+        answer_callback(token, cb_id, "Abgebrochen")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, "❌ Abgebrochen.")
+        return
+    if data == "add:guide":
+        clear_state(user_id)
+        answer_callback(token, cb_id, "Guide gestartet")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, "🧭 Geführter Assistent wird gestartet…")
+        start_addguide(token, chat_id, user_id)
+        return
+    if data == "add:save":
+        if not state or state.get("mode") != "add_preview":
+            answer_callback(token, cb_id, "Keine aktive Vorschau", show_alert=True)
+            return
+        draft = state.get("draft")
+        if not isinstance(draft, dict):
+            answer_callback(token, cb_id, "Vorschau ungültig", show_alert=True)
+            return
+        try:
+            clear_state(user_id)
+            save_watch_and_confirm(token, chat_id, message_id, draft)
+            answer_callback(token, cb_id, "Gespeichert")
+        except Exception as exc:
+            log.error("Add save fehlgeschlagen: %s", exc)
+            answer_callback(token, cb_id, "Fehler beim Speichern", show_alert=True)
+        return
+
+    # ADDGUIDE
+    if data == "ag:cancel":
+        clear_state(user_id)
+        answer_callback(token, cb_id, "Abgebrochen")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, "❌ /addguide abgebrochen.")
+        return
+    if data.startswith("ag:cat:"):
+        if not state or state.get("mode") != "addguide" or state.get("step") != "category":
+            answer_callback(token, cb_id, "Keine aktive /addguide-Sitzung", show_alert=True)
+            return
+        cat = data.split(":", 2)[2]
+        cats = load_categories()
+        if cat not in cats and cats:
+            # allow case-insensitive
+            low = {k.lower(): k for k in cats.keys()}
+            cat = low.get(cat.lower(), cat)
+        state["data"]["category"] = cat
+        state["step"] = "name"
+        set_state(user_id, state)
+        answer_callback(token, cb_id, f"Kategorie: {cat}")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, f"🧭 Schritt 1/4: Kategorie = {cat}")
+        send_message(
+            token, chat_id,
+            "🧭 Schritt 2/4: Produktname eingeben (z. B. \"Ovomaltine 500g\")",
+            reply_markup=json.dumps({"force_reply": True, "selective": True}),
+        )
+        return
+    if data.startswith("ag:unit:"):
+        if not state or state.get("mode") != "addguide" or state.get("step") != "unit":
+            answer_callback(token, cb_id, "Nicht im Unit-Schritt", show_alert=True)
+            return
+        unit = data.split(":", 2)[2]
+        if unit not in {"piece", "kg", "l", "m"}:
+            answer_callback(token, cb_id, "Ungültige Einheit", show_alert=True)
+            return
+        state["data"]["unit"] = unit
+        # build draft
+        d = state["data"]
+        name = d.get("name", "Produkt")
+        existing_ids = {w.get("id") for w in load_all_watches() if w.get("id")}
+        draft = {
+            "id": unique_watch_id(name, existing_ids),
+            "name": name,
+            "query": name,
+            "category": d.get("category", "general"),
+            "enabled": True,
+            "min_price": 0.0,
+            "target_price": float(d.get("target_price", 0)),
+            "unit": unit,
+            "include_keywords": guess_keywords(name),
+            "include_match_mode": "all",
+            "exclude_keywords": [],
+            "llm_hint": "",
+            "sources": None,
+            "grocery_stores": None,
+            "extra_urls": [],
+            "search_query": None,
+            "use_web_search": False,
+        }
+        state["mode"] = "addguide_preview"
+        state["step"] = "confirm"
+        state["draft"] = draft
+        set_state(user_id, state)
+        answer_callback(token, cb_id, f"Einheit: {unit}")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, f"🧭 Schritt 4/4: Einheit = {unit}")
+        send_message(token, chat_id, format_watch_preview(draft, title="Vorschau (/addguide)"), reply_markup=json.dumps(build_guide_confirm_keyboard()))
+        return
+    if data == "ag:save":
+        if not state or state.get("mode") != "addguide_preview":
+            answer_callback(token, cb_id, "Keine aktive Vorschau", show_alert=True)
+            return
+        draft = state.get("draft")
+        if not isinstance(draft, dict):
+            answer_callback(token, cb_id, "Vorschau ungültig", show_alert=True)
+            return
+        try:
+            clear_state(user_id)
+            save_watch_and_confirm(token, chat_id, message_id, draft)
+            answer_callback(token, cb_id, "Gespeichert")
+        except Exception as exc:
+            log.error("addguide save fehlgeschlagen: %s", exc)
+            answer_callback(token, cb_id, "Fehler beim Speichern", show_alert=True)
+        return
+
+    # REMOVE
+    if data == "rm:cancel":
+        clear_state(user_id)
+        answer_callback(token, cb_id, "Abgebrochen")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, "❌ Entfernen abgebrochen.")
+        return
+    if data.startswith("rm:"):
+        if not state or state.get("mode") != "remove":
+            answer_callback(token, cb_id, "Keine aktive /remove-Liste", show_alert=True)
+            return
+        try:
+            idx = int(data.split(":", 1)[1])
+        except Exception:
+            answer_callback(token, cb_id, "Ungültige Auswahl", show_alert=True)
+            return
+        custom = load_custom_watches()
+        if idx < 0 or idx >= len(custom):
+            answer_callback(token, cb_id, "Eintrag nicht mehr vorhanden", show_alert=True)
+            return
+        removed = custom.pop(idx)
+        try:
+            save_custom_watches_atomic(custom)
+            clear_state(user_id)
+            answer_callback(token, cb_id, "Entfernt")
+            if message_id:
+                edit_message_text(token, chat_id, message_id, f"🗑 Entfernt: {removed.get('name') or removed.get('id')}")
+        except Exception as exc:
+            log.error("remove fehlgeschlagen: %s", exc)
+            answer_callback(token, cb_id, "Fehler beim Entfernen", show_alert=True)
+        return
+
+    answer_callback(token, cb_id, "Unbekannte Aktion")
+
+
+def handle_text_message(token: str, chat_id: str, user_id: str, msg: dict) -> None:
+    text = (msg.get("text") or "").strip()
+    if not text:
+        return
+
+    # Guided flow replies (force_reply)
+    state = get_state(user_id)
+    if state and state.get("mode") == "addguide":
+        step = state.get("step")
+        if step == "name":
+            name = text.strip()
+            if len(name) < 2:
+                send_message(token, chat_id, "Name zu kurz. Bitte erneut eingeben:", reply_markup=json.dumps({"force_reply": True, "selective": True}))
+                return
+            state["data"]["name"] = name[:120]
+            state["step"] = "price"
+            set_state(user_id, state)
+            send_message(token, chat_id, "🧭 Schritt 3/4: Zielpreis in CHF eingeben (z. B. 5.50 oder 5,50)", reply_markup=json.dumps({"force_reply": True, "selective": True}))
+            return
+        if step == "price":
+            price = parse_price(text)
+            if price is None:
+                send_message(token, chat_id, "Ungültiger Preis. Bitte Zahl > 0 eingeben (z. B. 5.50):", reply_markup=json.dumps({"force_reply": True, "selective": True}))
+                return
+            state["data"]["target_price"] = price
+            state["step"] = "unit"
+            set_state(user_id, state)
+            send_message(token, chat_id, "🧭 Schritt 4/4: Einheit wählen:", reply_markup=json.dumps(build_unit_keyboard()))
+            return
+
+    # Commands
+    if is_command(text, "/status"):
+        try:
+            send_message(token, chat_id, build_status_message())
+        except Exception as exc:
+            log.error("/status fehlgeschlagen: %s", exc)
+            send_message(token, chat_id, f"Status konnte nicht gelesen werden: {exc}")
+        return
+
+    if is_command(text, "/add"):
+        handle_add_command(token, chat_id, user_id, text)
+        return
+    if is_command(text, "/addguide"):
+        start_addguide(token, chat_id, user_id)
+        return
+    if is_command(text, "/list"):
+        handle_list_command(token, chat_id)
+        return
+    if is_command(text, "/remove"):
+        handle_remove_command(token, chat_id, user_id)
+        return
+
+    is_searchnew = is_command(text, "/searchnew")
+    is_search = is_command(text, "/search") and not is_searchnew
+    if not (is_search or is_searchnew):
+        return
+
+    ignore_cooldown = is_searchnew
+    if RUNNING.is_set():
+        log.info("Suche läuft bereits, Befehl ignoriert: %s", text)
+        send_message(token, chat_id, "Eine Suche läuft bereits. Bitte warten.")
+        return
+    RUNNING.set()
+    thread = threading.Thread(
+        target=run_search,
+        args=(token, chat_id, ignore_cooldown, RUNNING),
+        daemon=True,
+        name="price-agent-search",
+    )
+    thread.start()
 
 
 def build_status_message() -> str:
@@ -95,9 +727,14 @@ def build_status_message() -> str:
         else:
             lines.append("Letzter Lauf: noch keine run_history vorhanden")
 
-        active = load_active_watch_count()
+        active = 0
+        try:
+            watches = load_all_watches()
+            active = sum(1 for w in watches if w.get("enabled", True))
+        except Exception:
+            active = 0
         if active:
-            lines.append(f"Aktive Watches (Config): {active}")
+            lines.append(f"Aktive Watches (Config+Custom): {active}")
 
         sources = conn.execute(
             """
@@ -169,6 +806,9 @@ def run_search(token: str, chat_id: str, ignore_cooldown: bool, running: threadi
         running.clear()
 
 
+RUNNING = threading.Event()
+
+
 def main() -> None:
     load_env(ENV_PATH)
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -183,7 +823,7 @@ def main() -> None:
     try:
         resp = httpx.post(
             f"https://api.telegram.org/bot{token}/getUpdates",
-            json={"timeout": 0, "offset": -1},
+            json={"timeout": 0, "offset": -1, "allowed_updates": ["message", "callback_query"]},
             timeout=20,
         )
         resp.raise_for_status()
@@ -197,20 +837,39 @@ def main() -> None:
     except Exception as exc:
         log.warning("Konnte alte Updates nicht verwerfen: %s", exc)
 
-    running = threading.Event()
     log.info("Bot-Listener gestartet (Chat-ID: %s).", allowed_chat_id)
 
     while True:
         try:
-            payload = {"timeout": POLL_TIMEOUT}
+            payload: dict[str, Any] = {"timeout": POLL_TIMEOUT, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 payload["offset"] = offset
             data = tg_api(token, "getUpdates", payload)
             for update in data.get("result", []):
                 offset = update["update_id"] + 1
+
+                callback = update.get("callback_query")
+                if callback:
+                    from_user = callback.get("from") or {}
+                    user_id = str(from_user.get("id", ""))
+                    msg = callback.get("message") or {}
+                    chat = msg.get("chat") or {}
+                    chat_id = str(chat.get("id", ""))
+                    if chat_id != allowed_chat_id:
+                        # ignore silently
+                        try:
+                            answer_callback(token, callback.get("id", ""), "Nicht autorisiert", show_alert=True)
+                        except Exception:
+                            pass
+                        continue
+                    handle_callback(token, chat_id, user_id or chat_id, callback)
+                    continue
+
                 msg = update.get("message") or update.get("edited_message") or {}
                 chat = msg.get("chat") or {}
                 chat_id = str(chat.get("id", ""))
+                from_user = msg.get("from") or {}
+                user_id = str(from_user.get("id", chat_id))
                 text = (msg.get("text") or "").strip()
 
                 if chat_id != allowed_chat_id:
@@ -218,35 +877,7 @@ def main() -> None:
                 if not text:
                     continue
 
-                if is_command(text, "/status"):
-                    try:
-                        send_message(token, chat_id, build_status_message())
-                    except Exception as exc:
-                        log.error("/status fehlgeschlagen: %s", exc)
-                        send_message(token, chat_id, f"Status konnte nicht gelesen werden: {exc}")
-                    continue
-
-                is_searchnew = is_command(text, "/searchnew")
-                is_search = is_command(text, "/search") and not is_searchnew
-                if not (is_search or is_searchnew):
-                    continue
-
-                ignore_cooldown = is_searchnew
-
-                # Doppelte Ausführung verhindern
-                if running.is_set():
-                    log.info("Suche läuft bereits, Befehl ignoriert: %s", text)
-                    send_message(token, chat_id, "Eine Suche läuft bereits. Bitte warten.")
-                    continue
-
-                running.set()
-                thread = threading.Thread(
-                    target=run_search,
-                    args=(token, chat_id, ignore_cooldown, running),
-                    daemon=True,
-                    name="price-agent-search",
-                )
-                thread.start()
+                handle_text_message(token, chat_id, user_id, msg)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             log.warning("Netzwerkfehler beim Polling: %s", exc)
             time.sleep(5)
