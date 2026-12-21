@@ -10,7 +10,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+import html as _html
 import httpx
+
+
+def html_escape(text: str) -> str:
+    return _html.escape(str(text))
 
 BASE_DIR = Path("/opt/price-agent")
 ENV_PATH = BASE_DIR / ".env"
@@ -146,6 +151,86 @@ def save_custom_watches_atomic(watches: list[dict]) -> None:
     payload = {"watches": watches}
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, CUSTOM_WATCHES_PATH)
+
+def ensure_watch_overrides_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS watch_overrides (
+            watch_id TEXT PRIMARY KEY,
+            enabled INTEGER,
+            muted_until TEXT,
+            target_price REAL,
+            updated_at TEXT
+        )
+        """
+    )
+    conn.commit()
+
+
+def db_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    ensure_watch_overrides_table(conn)
+    return conn
+
+
+def get_watch_overrides() -> dict[str, dict]:
+    if not DB_PATH.exists():
+        return {}
+    conn = db_connect()
+    try:
+        rows = conn.execute("SELECT watch_id, enabled, muted_until, target_price, updated_at FROM watch_overrides").fetchall()
+        return {str(r["watch_id"]): dict(r) for r in rows}
+    finally:
+        conn.close()
+
+
+def upsert_watch_override(watch_id: str, **fields: Any) -> None:
+    conn = db_connect()
+    try:
+        existing = conn.execute("SELECT watch_id FROM watch_overrides WHERE watch_id=?", (watch_id,)).fetchone()
+        now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        if existing:
+            sets = ["updated_at=?"]
+            vals: list[Any] = [now]
+            for k, v in fields.items():
+                sets.append(f"{k}=?")
+                vals.append(v)
+            vals.append(watch_id)
+            conn.execute(f"UPDATE watch_overrides SET {', '.join(sets)} WHERE watch_id=?", vals)
+        else:
+            cols = ["watch_id", "enabled", "muted_until", "target_price", "updated_at"]
+            data = {"watch_id": watch_id, "enabled": None, "muted_until": None, "target_price": None, "updated_at": now}
+            data.update(fields)
+            conn.execute(
+                f"INSERT INTO watch_overrides ({', '.join(cols)}) VALUES ({', '.join(['?']*len(cols))})",
+                [data[c] for c in cols],
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def apply_overrides_to_watch(w: dict, overrides: dict[str, dict]) -> dict:
+    out = dict(w)
+    ov = overrides.get(str(out.get("id")))
+    if not ov:
+        return out
+    if ov.get("enabled") is not None:
+        out["enabled"] = bool(int(ov["enabled"]))
+    if ov.get("target_price") is not None:
+        try:
+            out["target_price"] = float(ov["target_price"])
+        except Exception:
+            pass
+    out["_muted_until"] = ov.get("muted_until")
+    return out
+
+
+def load_all_watches_with_overrides() -> list[dict]:
+    watches = load_all_watches()
+    overrides = get_watch_overrides()
+    return [apply_overrides_to_watch(w, overrides) for w in watches]
 
 
 def slugify(text: str) -> str:
@@ -431,7 +516,7 @@ def parse_add_with_gemini(freetext: str) -> dict:
 
 
 def handle_list_command(token: str, chat_id: str) -> None:
-    watches = load_all_watches()
+    watches = load_all_watches_with_overrides()
     if not watches:
         send_message(token, chat_id, "Keine Watches gefunden.")
         return
@@ -451,7 +536,27 @@ def handle_list_command(token: str, chat_id: str) -> None:
                 tp_s = f"CHF {float(tp):.2f}/{unit}"
             except Exception:
                 tp_s = f"CHF ?/{unit}"
-            lines.append(f"• {name} — {tp_s} ({w.get('id')})")
+            flags = []
+            if not w.get("enabled", True):
+                flags.append("pausiert")
+            mu = w.get("_muted_until")
+            if mu:
+                try:
+                    from datetime import datetime
+                    dt = None
+                    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+                        try:
+                            dt = datetime.strptime(str(mu), fmt); break
+                        except Exception:
+                            pass
+                    if dt is None:
+                        dt = datetime.fromisoformat(str(mu))
+                    if dt > datetime.utcnow():
+                        flags.append(f"stumm bis {dt.strftime('%d.%m.')}")
+                except Exception:
+                    pass
+            flag_s = f" [{' ,'.join(flags)}]" if flags else ""
+            lines.append(f"• {name} — {tp_s} ({w.get('id')}){flag_s}")
     text = "\n".join(lines)
     if len(text) > 3900:
         text = text[:3897] + "..."
@@ -470,6 +575,162 @@ def handle_remove_command(token: str, chat_id: str, user_id: str) -> None:
     rows.append([{"text": "❌ Abbrechen", "callback_data": "rm:cancel"}])
     set_state(user_id, {"mode": "remove", "ids": [w.get("id") for w in custom]})
     send_message(token, chat_id, "Welche custom Watch entfernen?", reply_markup=json.dumps(make_inline_keyboard(rows)))
+
+
+def _sparkline(values: list[float]) -> str:
+    if not values:
+        return ""
+    blocks = "▁▂▃▄▅▆▇█"
+    lo, hi = min(values), max(values)
+    if hi == lo:
+        return blocks[0] * len(values)
+    out = []
+    for v in values:
+        idx = int((v - lo) / (hi - lo) * (len(blocks) - 1))
+        idx = max(0, min(idx, len(blocks) - 1))
+        out.append(blocks[idx])
+    return "".join(out)
+
+
+def _find_watch_for_history(term: str) -> dict | None:
+    term_l = term.strip().lower()
+    if not term_l:
+        return None
+    watches = load_all_watches_with_overrides()
+    # exact id
+    for w in watches:
+        if str(w.get("id", "")).lower() == term_l:
+            return w
+    # name/id contains
+    matches = [w for w in watches if term_l in str(w.get("name", "")).lower() or term_l in str(w.get("id", "")).lower()]
+    if len(matches) == 1:
+        return matches[0]
+    # prefer startswith
+    starts = [w for w in matches if str(w.get("name", "")).lower().startswith(term_l)]
+    if len(starts) == 1:
+        return starts[0]
+    return matches[0] if matches else None
+
+
+def build_history_message(term: str) -> str:
+    if not DB_PATH.exists():
+        return "Keine DB gefunden."
+    watch = _find_watch_for_history(term)
+    conn = db_connect()
+    try:
+        if watch:
+            watch_id = str(watch.get("id"))
+            rows = conn.execute(
+                """
+                SELECT normalized_price, normalized_unit, shop, product_name, fetched_at
+                FROM price_history
+                WHERE watch_id = ?
+                  AND fetched_at >= datetime('now', '-90 days')
+                ORDER BY fetched_at ASC
+                """,
+                (watch_id,),
+            ).fetchall()
+            title = f"📈 Preisverlauf: {watch.get('name', watch_id)}"
+            unit = watch.get("unit", "")
+        else:
+            rows = conn.execute(
+                """
+                SELECT normalized_price, normalized_unit, shop, product_name, fetched_at
+                FROM price_history
+                WHERE lower(product_name) LIKE ?
+                  AND fetched_at >= datetime('now', '-90 days')
+                ORDER BY fetched_at ASC
+                """,
+                (f"%{term.lower()}%",),
+            ).fetchall()
+            title = f"📈 Preisverlauf: {term}"
+            unit = rows[-1]["normalized_unit"] if rows else ""
+
+        if not rows:
+            return f"{title}\nKeine Daten in den letzten 90 Tagen gefunden."
+
+        prices = [float(r["normalized_price"]) for r in rows]
+        latest = rows[-1]
+        min_p, max_p = min(prices), max(prices)
+        avg_p = sum(prices) / len(prices)
+        # sparkline over last 14 points (downsample if needed)
+        series = prices[-14:]
+        if len(prices) > 14:
+            # sample 14 evenly
+            step = len(prices) / 14
+            series = [prices[int(i * step)] for i in range(14)]
+        spark = _sparkline(series)
+        unit_label = latest["normalized_unit"] or unit or ""
+        lines = [
+            title,
+            f"Zeitraum: letzte 90 Tage ({len(prices)} Messpunkte)",
+            f"Min: CHF {min_p:.2f} | Ø: CHF {avg_p:.2f} | Max: CHF {max_p:.2f} / {unit_label}",
+            f"Aktuell: CHF {float(latest['normalized_price']):.2f} / {unit_label} bei {latest['shop']}",
+            f"Datum: {latest['fetched_at']}",
+        ]
+        if spark:
+            lines.append(f"Trend (14 Pkt): {spark}")
+        if not watch:
+            # show matched product sample
+            names = []
+            seen = set()
+            for r in rows[-10:]:
+                n = str(r["product_name"])
+                if n not in seen:
+                    seen.add(n); names.append(n)
+            if names:
+                lines.append("Produkte: " + ", ".join(names[:3]))
+        return "\n".join(lines)
+    finally:
+        conn.close()
+
+
+def handle_history_command(token: str, chat_id: str, text: str) -> None:
+    term = command_args(text, "/history")
+    if not term:
+        watches = load_all_watches_with_overrides()
+        active = [w for w in watches if w.get("enabled", True)]
+        if not active:
+            send_message(token, chat_id, "Keine aktiven Watches gefunden.")
+            return
+        rows = []
+        row = []
+        for w in active[:30]:
+            label = (w.get("name") or w.get("id") or "?")[:35]
+            cb = f"hist:pick:{str(w.get('id'))[:45]}"
+            row.append({"text": label, "callback_data": cb})
+            if len(row) == 2:
+                rows.append(row); row = []
+        if row:
+            rows.append(row)
+        rows.append([{"text": "❌ Abbrechen", "callback_data": "hist:cancel"}])
+        send_message(token, chat_id, "📈 Verlauf für welchen Watch anzeigen?", reply_markup=json.dumps(make_inline_keyboard(rows)))
+        return
+    try:
+        send_message(token, chat_id, build_history_message(term))
+    except Exception as exc:
+        log.error("/history fehlgeschlagen: %s", exc)
+        send_message(token, chat_id, f"History konnte nicht geladen werden: {exc}")
+
+
+def handle_edit_command(token: str, chat_id: str, user_id: str) -> None:
+    watches = load_all_watches_with_overrides()
+    active = [w for w in watches if w.get("enabled", True)]
+    if not active:
+        send_message(token, chat_id, "Keine aktiven Watches gefunden.")
+        return
+    rows = []
+    for w in active[:40]:
+        name = (w.get("name") or w.get("id") or "?")[:28]
+        tp = w.get("target_price", 0)
+        unit = w.get("unit", "")
+        try:
+            label = f"{name} (CHF {float(tp):.2f}/{unit})"[:60]
+        except Exception:
+            label = name
+        rows.append([{"text": label, "callback_data": f"edit:pick:{str(w.get('id'))[:45]}"}])
+    rows.append([{"text": "❌ Abbrechen", "callback_data": "edit:cancel"}])
+    send_message(token, chat_id, "✏️ Zielpreis für welchen Watch ändern?", reply_markup=json.dumps(make_inline_keyboard(rows)))
 
 
 def handle_callback(token: str, chat_id: str, user_id: str, callback: dict) -> None:
@@ -629,6 +890,81 @@ def handle_callback(token: str, chat_id: str, user_id: str, callback: dict) -> N
             answer_callback(token, cb_id, "Fehler beim Entfernen", show_alert=True)
         return
 
+    # ALERT ACTIONS
+    if data.startswith("alert_pause:") or data.startswith("alert_mute14:"):
+        watch_id = data.split(":", 1)[1].strip()
+        if not watch_id:
+            answer_callback(token, cb_id, "Ungültige Watch-ID", show_alert=True)
+            return
+        original = (msg.get("text") or msg.get("caption") or "").strip()
+        try:
+            if data.startswith("alert_pause:"):
+                upsert_watch_override(watch_id, enabled=0)
+                status_line = f"\n\n✅ Watch <code>{html_escape(watch_id)}</code> pausiert."
+                cb_text = "Watch pausiert"
+            else:
+                from datetime import datetime, timedelta
+                muted_until = (datetime.utcnow() + timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
+                upsert_watch_override(watch_id, muted_until=muted_until)
+                status_line = f"\n\n🔕 <code>{html_escape(watch_id)}</code> für 14 Tage stummgeschaltet (bis {muted_until} UTC)."
+                cb_text = "14 Tage stummgeschaltet"
+            if message_id:
+                # original is plain text from Telegram callback; escape for HTML parse_mode
+                new_text = (html_escape(original) + status_line).strip()
+                # Telegram edit limit
+                if len(new_text) > 4000:
+                    new_text = new_text[:3997] + "..."
+                edit_message_text(token, chat_id, message_id, new_text, parse_mode="HTML", reply_markup=json.dumps({"inline_keyboard": []}))
+            answer_callback(token, cb_id, cb_text)
+        except Exception as exc:
+            log.error("Alert-Callback fehlgeschlagen: %s", exc)
+            answer_callback(token, cb_id, "Fehler beim Speichern", show_alert=True)
+        return
+
+    # EDIT
+    if data == "edit:cancel":
+        clear_state(user_id)
+        answer_callback(token, cb_id, "Abgebrochen")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, "❌ /edit abgebrochen.")
+        return
+    if data.startswith("edit:pick:"):
+        watch_id = data.split(":", 2)[2]
+        watches = load_all_watches_with_overrides()
+        target = next((w for w in watches if str(w.get("id")) == watch_id), None)
+        if not target:
+            answer_callback(token, cb_id, "Watch nicht gefunden", show_alert=True)
+            return
+        set_state(user_id, {"mode": "edit_price", "watch_id": watch_id, "watch_name": target.get("name", watch_id), "unit": target.get("unit", "")})
+        answer_callback(token, cb_id, "Watch gewählt")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, f"✏️ {target.get('name', watch_id)}\nAktueller Zielpreis: CHF {float(target.get('target_price', 0)):.2f} / {target.get('unit','')}")
+        send_message(token, chat_id, f"Neuen Zielpreis in CHF für \"{target.get('name', watch_id)}\" eingeben (z. B. 5.50):", reply_markup=json.dumps({"force_reply": True, "selective": True}))
+        return
+
+    # HISTORY
+    if data == "hist:cancel":
+        clear_state(user_id)
+        answer_callback(token, cb_id, "Abgebrochen")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, "❌ /history abgebrochen.")
+        return
+    if data.startswith("hist:pick:"):
+        watch_id = data.split(":", 2)[2]
+        answer_callback(token, cb_id, "Lade Verlauf...")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, "⏳ Lade Preisverlauf...")
+        try:
+            text = build_history_message(watch_id)
+            if message_id:
+                edit_message_text(token, chat_id, message_id, text)
+            else:
+                send_message(token, chat_id, text)
+        except Exception as exc:
+            log.error("/history callback fehlgeschlagen: %s", exc)
+            send_message(token, chat_id, f"History konnte nicht geladen werden: {exc}")
+        return
+
     answer_callback(token, cb_id, "Unbekannte Aktion")
 
 
@@ -662,6 +998,23 @@ def handle_text_message(token: str, chat_id: str, user_id: str, msg: dict) -> No
             send_message(token, chat_id, "🧭 Schritt 4/4: Einheit wählen:", reply_markup=json.dumps(build_unit_keyboard()))
             return
 
+    if state and state.get("mode") == "edit_price":
+        price = parse_price(text)
+        if price is None:
+            send_message(token, chat_id, "Ungültiger Preis. Bitte Zahl > 0 eingeben (z. B. 5.50):", reply_markup=json.dumps({"force_reply": True, "selective": True}))
+            return
+        watch_id = state.get("watch_id")
+        watch_name = state.get("watch_name", watch_id)
+        unit = state.get("unit", "")
+        try:
+            upsert_watch_override(str(watch_id), target_price=float(price))
+            clear_state(user_id)
+            send_message(token, chat_id, f"✅ Zielpreis aktualisiert: {watch_name} → CHF {price:.2f} / {unit}")
+        except Exception as exc:
+            log.error("/edit speichern fehlgeschlagen: %s", exc)
+            send_message(token, chat_id, f"Fehler beim Speichern: {exc}")
+        return
+
     # Commands
     if is_command(text, "/status"):
         try:
@@ -682,6 +1035,12 @@ def handle_text_message(token: str, chat_id: str, user_id: str, msg: dict) -> No
         return
     if is_command(text, "/remove"):
         handle_remove_command(token, chat_id, user_id)
+        return
+    if is_command(text, "/history"):
+        handle_history_command(token, chat_id, text)
+        return
+    if is_command(text, "/edit"):
+        handle_edit_command(token, chat_id, user_id)
         return
 
     is_searchnew = is_command(text, "/searchnew")
@@ -729,7 +1088,7 @@ def build_status_message() -> str:
 
         active = 0
         try:
-            watches = load_all_watches()
+            watches = load_all_watches_with_overrides()
             active = sum(1 for w in watches if w.get("enabled", True))
         except Exception:
             active = 0

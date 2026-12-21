@@ -98,6 +98,13 @@ def init_db(conn: sqlite3.Connection) -> None:
             consecutive_failures INTEGER DEFAULT 0,
             last_warning_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS watch_overrides (
+            watch_id TEXT PRIMARY KEY,
+            enabled INTEGER,
+            muted_until TEXT,
+            target_price REAL,
+            updated_at TEXT
+        );
         CREATE INDEX IF NOT EXISTS idx_history_watch_date
             ON price_history (watch_id, fetched_at);
         """
@@ -107,6 +114,11 @@ def init_db(conn: sqlite3.Connection) -> None:
     ensure_column(conn, "price_history", "source_id", "TEXT")
     # Migration für source_status (falls Tabelle alt)
     ensure_column(conn, "source_status", "last_warning_at", "TEXT")
+    # Migration für watch_overrides (falls Tabelle alt)
+    ensure_column(conn, "watch_overrides", "enabled", "INTEGER")
+    ensure_column(conn, "watch_overrides", "muted_until", "TEXT")
+    ensure_column(conn, "watch_overrides", "target_price", "REAL")
+    ensure_column(conn, "watch_overrides", "updated_at", "TEXT")
     conn.commit()
 
 
@@ -145,6 +157,61 @@ def _norm_hash_text(text: str) -> str:
 def make_offer_hash(shop: str, product_name: str, price_chf: float) -> str:
     raw = f"{_norm_hash_text(shop)}|{_norm_hash_text(product_name)}|{price_chf:.2f}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def load_watch_overrides(conn: sqlite3.Connection) -> dict[str, dict]:
+    rows = conn.execute(
+        "SELECT watch_id, enabled, muted_until, target_price, updated_at FROM watch_overrides"
+    ).fetchall()
+    out: dict[str, dict] = {}
+    for watch_id, enabled, muted_until, target_price, updated_at in rows:
+        out[str(watch_id)] = {
+            "enabled": enabled,
+            "muted_until": muted_until,
+            "target_price": target_price,
+            "updated_at": updated_at,
+        }
+    return out
+
+
+def is_muted(override: dict | None) -> bool:
+    if not override:
+        return False
+    muted_until = override.get("muted_until")
+    if not muted_until:
+        return False
+    row = None
+    try:
+        # compare as SQLite datetime
+        # use a lightweight check via sqlite in caller not available here; parse simply
+        from datetime import datetime
+        # accept "YYYY-MM-DD HH:MM:SS" or ISO
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+            try:
+                dt = datetime.strptime(str(muted_until), fmt)
+                return dt > datetime.utcnow()
+            except Exception:
+                pass
+        # fallback: try fromisoformat
+        dt = datetime.fromisoformat(str(muted_until))
+        return dt > datetime.utcnow()
+    except Exception:
+        return False
+
+
+def effective_watch_settings(watch: WatchItem, overrides: dict[str, dict]) -> dict:
+    ov = overrides.get(watch.id) or {}
+    enabled = watch.enabled
+    if ov.get("enabled") is not None:
+        enabled = bool(int(ov["enabled"]))
+    target_price = watch.target_price
+    if ov.get("target_price") is not None:
+        try:
+            target_price = float(ov["target_price"])
+        except Exception:
+            target_price = watch.target_price
+    muted = is_muted(ov)
+    return {"enabled": enabled, "target_price": target_price, "muted": muted}
 
 
 def record_source_result(conn: sqlite3.Connection, source_id: str, ok: bool, error: str = "") -> int:
@@ -408,7 +475,7 @@ def search_web_ch(
 TELEGRAM_MAX_LEN = 4096
 
 
-def send_telegram(token: str, chat_id: str, text_html: str) -> bool:
+def send_telegram(token: str, chat_id: str, text_html: str, reply_markup: dict | None = None) -> bool:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
         "chat_id": chat_id,
@@ -416,6 +483,8 @@ def send_telegram(token: str, chat_id: str, text_html: str) -> bool:
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     try:
         resp = httpx.post(url, json=payload, timeout=15)
         resp.raise_for_status()
@@ -428,14 +497,16 @@ def send_telegram(token: str, chat_id: str, text_html: str) -> bool:
 def build_watch_alert_messages(
     watch: WatchItem,
     alerts: list[dict],
+    target_price: float | None = None,
 ) -> list[str]:
     """Baut gebündelte Telegram-Nachrichten (max. 4096 Zeichen) pro Watch."""
     unit_label = {"piece": "Stk.", "kg": "kg", "l": "L", "m": "m"}.get(
         watch.unit, watch.unit
     )
+    tp = watch.target_price if target_price is None else target_price
     header = (
         f"<b>Preis-Alarm: {html.escape(watch.name)}</b>\n"
-        f"<i>Kategorie: {html.escape(watch.category)} | Ziel: ≤ CHF {watch.target_price:.2f} / {unit_label}</i>"
+        f"<i>Kategorie: {html.escape(watch.category)} | Ziel: ≤ CHF {tp:.2f} / {unit_label}</i>"
     )
 
     sorted_alerts = sorted(alerts, key=lambda a: (a["norm_price"], a["offer"].price_chf))
@@ -546,6 +617,7 @@ def main() -> None:
     client = genai.Client(api_key=api_key)
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
+    watch_overrides = load_watch_overrides(conn)
 
     run_started = time.time()
     run_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -556,8 +628,9 @@ def main() -> None:
     source_results: dict[str, dict[str, Any]] = {}
 
     for watch in config.watches:
-        if not watch.enabled:
-            log.info("[%s] Übersprungen (disabled).", watch.id)
+        eff = effective_watch_settings(watch, watch_overrides)
+        if not eff["enabled"]:
+            log.info("[%s] Übersprungen (disabled/override).", watch.id)
             continue
 
         # Historischer Tiefstpreis VOR diesem Lauf (für Tiefstpreis-Markierung)
@@ -677,7 +750,8 @@ def main() -> None:
             conn.commit()
 
             # Zielpreis-Prüfung
-            if norm_price > watch.target_price:
+            eff_target = eff["target_price"]
+            if norm_price > eff_target:
                 continue
 
             # Anti-Spam-Prüfung (SQLite)
@@ -713,37 +787,46 @@ def main() -> None:
 
         # Gebündelte Telegram-Nachricht(en) pro Watch senden
         if pending_alerts:
-            messages = build_watch_alert_messages(watch, pending_alerts)
-            all_sent = True
-            for msg in messages:
-                if not send_telegram(tg_token, tg_chat_id, msg):
-                    all_sent = False
-                    break
-
-            if all_sent:
-                for item in pending_alerts:
-                    offer = item["offer"]
-                    conn.execute(
-                        """
-                        INSERT INTO sent_alerts (offer_hash, watch_id, shop, product_name, price_chf, last_notified_at)
-                        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                        ON CONFLICT(offer_hash) DO UPDATE SET last_notified_at = CURRENT_TIMESTAMP
-                        """,
-                        (item["offer_hash"], watch.id, offer.shop, offer.product_name, offer.price_chf),
-                    )
-                conn.commit()
-                total_alerts_sent += len(pending_alerts)
-                log.info(
-                    "[%s] Telegram-Alarm gesendet: %d Treffer (gebündelt in %d Nachricht(en)).",
-                    watch.id,
-                    len(pending_alerts),
-                    len(messages),
-                )
+            if eff["muted"] and not ignore_cooldown:
+                log.info("[%s] %d Treffer, aber Watch ist stummgeschaltet – kein Alert.", watch.id, len(pending_alerts))
             else:
-                log.warning(
-                    "[%s] Telegram-Versand unvollständig – sent_alerts nicht aktualisiert.",
-                    watch.id,
-                )
+                messages = build_watch_alert_messages(watch, pending_alerts, target_price=eff["target_price"])
+                reply_markup = {
+                    "inline_keyboard": [[
+                        {"text": "🛒 Gekauft / Pausieren", "callback_data": f"alert_pause:{watch.id}"[:64]},
+                        {"text": "🔕 14 Tage stumm", "callback_data": f"alert_mute14:{watch.id}"[:64]},
+                    ]]
+                }
+                all_sent = True
+                for msg in messages:
+                    if not send_telegram(tg_token, tg_chat_id, msg, reply_markup=reply_markup):
+                        all_sent = False
+                        break
+
+                if all_sent:
+                    for item in pending_alerts:
+                        offer = item["offer"]
+                        conn.execute(
+                            """
+                            INSERT INTO sent_alerts (offer_hash, watch_id, shop, product_name, price_chf, last_notified_at)
+                            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                            ON CONFLICT(offer_hash) DO UPDATE SET last_notified_at = CURRENT_TIMESTAMP
+                            """,
+                            (item["offer_hash"], watch.id, offer.shop, offer.product_name, offer.price_chf),
+                        )
+                    conn.commit()
+                    total_alerts_sent += len(pending_alerts)
+                    log.info(
+                        "[%s] Telegram-Alarm gesendet: %d Treffer (gebündelt in %d Nachricht(en)).",
+                        watch.id,
+                        len(pending_alerts),
+                        len(messages),
+                    )
+                else:
+                    log.warning(
+                        "[%s] Telegram-Versand unvollständig – sent_alerts nicht aktualisiert.",
+                        watch.id,
+                    )
 
     # Quellenstatus speichern + Warnungen bei Komplettausfall
     for source_id, sr in source_results.items():
