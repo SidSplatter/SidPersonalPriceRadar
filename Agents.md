@@ -25,7 +25,7 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
 3. **Pre-Filter (Pi):** Extrahiert `<script type="application/ld+json">` und entfernt via `BeautifulSoup4` Skripte, Styles, Navigation, Footer und SVGs. Reduziert HTML auf max. 25'000 Zeichen Reintext.
 4. **Extraktion (Cloud-LLM):** `gemini-3.5-flash-lite` (über `google-genai`) extrahiert Angebote strikt typisiert in ein Pydantic-Schema (`OfferList` → `ExtractedOffer`: `shop`, `product_name`, `price_chf`, `quantity_value`, `quantity_unit`, `url`).
 5. **Normierung & Filter (Pi):** Preisberechnungen (`CHF/kg`, `CHF/l`, `CHF/m`, `CHF/Stück`) erfolgen **ausschliesslich in Python** (`normalize_price`), niemals durch das LLM. `include_keywords` (mit `include_match_mode: all|any`), `exclude_keywords`, `min_price` und `enabled` werden in Python ausgewertet. Transiente Gemini-503/Serverfehler werden in `extract_from_url()` bis 3× mit Backoff (3s/6s) wiederholt.
-6. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft. Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert).
+6. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft (Shop/Produktname werden dafür alphanumerisch normalisiert). Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert). Alte `price_history`-Einträge werden automatisch nach `history_retention_days` bereinigt.
 7. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API.
 8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`. Während einer laufenden Suche werden weitere Befehle abgewiesen.
 
@@ -95,14 +95,14 @@ ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 [x] SQLite-Schema definiert
 [x] Telegram-Bot für Benachrichtigungen getestet
 [x] systemd-Timer einrichten (2× täglich: 08:00 und 16:00) — Units im Repo unter `systemd/`
+[x] Datenmodell/Konfiguration für beliebige Produktkategorien und Suchbegriffe festziehen (Schema v2: `sources`-Templates + `watches` mit `enabled/category/min_price/include_keywords/llm_hint/sources/extra_urls`)
+[x] Parser/Module für Angebotsprospekte (Quelle A) anbinden — `swissgroceries-mcp` (Node/MCP, stdio) via `grocery_mcp.py`; pro Watch optional `grocery_stores`
+[x] Scraper/Abfragen für feste Shops (Quelle B) anbinden
 
 ---
 
 ## 8. Offene Ideen & nächste Schritte
-[x] Datenmodell/Konfiguration für beliebige Produktkategorien und Suchbegriffe festziehen (Schema v2: `sources`-Templates + `watches` mit `enabled/category/min_price/include_keywords/llm_hint/sources/extra_urls`)
-[x] Parser/Module für Angebotsprospekte (Quelle A) anbinden — `swissgroceries-mcp` (Node/MCP, stdio) via `grocery_mcp.py`; pro Watch optional `grocery_stores`
-[ ] Scraper/Abfragen für feste Shops (Quelle B) anbinden
-[ ] Preisnormalisierung & Deduplizierung in SQLite umsetzen
+[x] Preisnormalisierung & Deduplizierung in SQLite umsetzen (normalize_price in Python; robuster alphanumerischer offer_hash; `history_retention_days`-Cleanup)
 [ ] Benachrichtigungslogik (z. B. Telegram bei neuem Tiefpreis / Schwellenwert)
 [ ] Fehlerbehandlung, Logging und Retry-Logik für Netzwerkfehler
 [ ] Alles bisherige funktioniert, als Version 1.0.0 einen Meilenstein erreicht.

@@ -2,7 +2,8 @@
   "schema_version": 2,
   "settings": {
     "alert_cooldown_days": 7,
-    "llm_model": "gemini-3.5-flash-lite"
+    "llm_model": "gemini-3.5-flash-lite",
+    "history_retention_days": 180
   },
   "sources": {
     "toppreise": {

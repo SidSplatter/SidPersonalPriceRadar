@@ -12,6 +12,7 @@ class Settings(BaseModel):
 
     alert_cooldown_days: int = Field(default=7, ge=0)
     llm_model: str = "gemini-3.5-flash-lite"
+    history_retention_days: int = Field(default=180, ge=1)
 
 
 class SourceTemplate(BaseModel):

@@ -115,8 +115,12 @@ def normalize_price(
     return None
 
 
+def _norm_hash_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
 def make_offer_hash(shop: str, product_name: str, price_chf: float) -> str:
-    raw = f"{shop.strip().lower()}|{product_name.strip().lower()}|{price_chf:.2f}"
+    raw = f"{_norm_hash_text(shop)}|{_norm_hash_text(product_name)}|{price_chf:.2f}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -452,6 +456,20 @@ def main() -> None:
                 )
                 conn.commit()
                 log.info("[%s] Telegram-Alarm gesendet: %s", watch.id, offer.product_name)
+
+    # Altes Preisverlauf aufräumen (SD-Karte schonen)
+    retention_days = settings.history_retention_days
+    cur = conn.execute(
+        "DELETE FROM price_history WHERE fetched_at < datetime('now', ?)",
+        (f"-{retention_days} days",),
+    )
+    conn.commit()
+    if cur.rowcount:
+        log.info(
+            "price_history bereinigt: %d alte Einträge gelöscht (>%d Tage).",
+            cur.rowcount,
+            retention_days,
+        )
 
     conn.close()
     log.info("Durchlauf abgeschlossen.")
