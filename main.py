@@ -283,6 +283,9 @@ def search_web_ch(
 
 
 # --- Telegram-Versand ---
+TELEGRAM_MAX_LEN = 4096
+
+
 def send_telegram(token: str, chat_id: str, text_html: str) -> bool:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
@@ -298,6 +301,66 @@ def send_telegram(token: str, chat_id: str, text_html: str) -> bool:
     except Exception as exc:
         log.error("Telegram-Versand fehlgeschlagen: %s", exc)
         return False
+
+
+def build_watch_alert_messages(
+    watch: WatchItem,
+    alerts: list[dict],
+) -> list[str]:
+    """Baut gebündelte Telegram-Nachrichten (max. 4096 Zeichen) pro Watch."""
+    unit_label = {"piece": "Stk.", "kg": "kg", "l": "L", "m": "m"}.get(
+        watch.unit, watch.unit
+    )
+    header = (
+        f"<b>Preis-Alarm: {html.escape(watch.name)}</b>\n"
+        f"<i>Kategorie: {html.escape(watch.category)} | Ziel: ≤ CHF {watch.target_price:.2f} / {unit_label}</i>"
+    )
+
+    sorted_alerts = sorted(alerts, key=lambda a: (a["norm_price"], a["offer"].price_chf))
+    messages: list[str] = []
+    current = header
+    for item in sorted_alerts:
+        offer = item["offer"]
+        norm_price = item["norm_price"]
+        prev_low = item["previous_low"]
+        is_new_low = item["is_new_low"]
+
+        lines = [
+            "",
+            f"• <b>{html.escape(offer.product_name)}</b>",
+            f"  Shop: {html.escape(offer.shop)}",
+            (
+                f"  Preis: <b>CHF {offer.price_chf:.2f}</b> "
+                f"(CHF {norm_price:.2f} / {unit_label})"
+            ),
+        ]
+        if is_new_low and prev_low is not None:
+            lines.append(
+                f"  🔥 <b>Neuer Tiefstpreis!</b> Bisher: CHF {prev_low:.2f} / {unit_label}"
+            )
+        if offer.url:
+            lines.append(f'  <a href="{html.escape(offer.url)}">Zum Angebot</a>')
+
+        block = "\n".join(lines)
+
+        if len(current) + len(block) > TELEGRAM_MAX_LEN:
+            if current.strip():
+                messages.append(current)
+            # Neuer Chunk beginnt mit kompakter Kopfzeile
+            cont_header = (
+                f"<b>Preis-Alarm: {html.escape(watch.name)}</b> <i>(Fortsetzung)</i>"
+            )
+            current = cont_header + block
+            # Falls ein einzelner Block trotzdem zu gross ist, hart kürzen
+            if len(current) > TELEGRAM_MAX_LEN:
+                messages.append(current[: TELEGRAM_MAX_LEN - 20] + "\n…")
+                current = cont_header
+        else:
+            current += block
+
+    if current.strip():
+        messages.append(current)
+    return messages
 
 
 # --- Hauptablauf ---
@@ -336,6 +399,13 @@ def main() -> None:
             log.info("[%s] Übersprungen (disabled).", watch.id)
             continue
 
+        # Historischer Tiefstpreis VOR diesem Lauf (für Tiefstpreis-Markierung)
+        row = conn.execute(
+            "SELECT MIN(normalized_price) FROM price_history WHERE watch_id = ?",
+            (watch.id,),
+        ).fetchone()
+        previous_low = float(row[0]) if row and row[0] is not None else None
+
         offers: list[tuple[str, ExtractedOffer]] = []
 
         # Modul 1: Direkte URLs (sources + extra_urls)
@@ -364,6 +434,9 @@ def main() -> None:
                 log.warning("[%s] grocery_mcp fehlgeschlagen: %s", watch.id, exc)
 
         log.info("[%s] %d Roh-Angebote gefunden.", watch.id, len(offers))
+
+        pending_alerts: list[dict] = []
+        seen_hashes: set[str] = set()
 
         for source_id, offer in offers:
             name_lower = offer.product_name.lower()
@@ -417,6 +490,10 @@ def main() -> None:
 
             # Anti-Spam-Prüfung (SQLite)
             offer_hash = make_offer_hash(offer.shop, offer.product_name, offer.price_chf)
+            if offer_hash in seen_hashes:
+                continue
+            seen_hashes.add(offer_hash)
+
             if not ignore_cooldown:
                 row = conn.execute(
                     """
@@ -431,31 +508,49 @@ def main() -> None:
                     log.info("[%s] Bereits gemeldet (Cooldown): %s", watch.id, offer.product_name)
                     continue
 
-            # Telegram-Nachricht senden
-            unit_label = {"piece": "Stk.", "kg": "kg", "l": "L", "m": "m"}.get(
-                watch.unit, watch.unit
+            is_new_low = previous_low is not None and norm_price < previous_low
+            pending_alerts.append(
+                {
+                    "offer": offer,
+                    "norm_price": norm_price,
+                    "offer_hash": offer_hash,
+                    "is_new_low": is_new_low,
+                    "previous_low": previous_low,
+                }
             )
-            msg = (
-                f"<b>Preis-Alarm: {html.escape(watch.name)}</b>\n"
-                f"Shop: {html.escape(offer.shop)}\n"
-                f"Produkt: {html.escape(offer.product_name)}\n"
-                f"Preis: <b>CHF {offer.price_chf:.2f}</b> "
-                f"(normiert: CHF {norm_price:.2f} / {unit_label}, Ziel: ≤ {watch.target_price:.2f})\n"
-            )
-            if offer.url:
-                msg += f'<a href="{html.escape(offer.url)}">Zum Angebot</a>'
 
-            if send_telegram(tg_token, tg_chat_id, msg):
-                conn.execute(
-                    """
-                    INSERT INTO sent_alerts (offer_hash, watch_id, shop, product_name, price_chf, last_notified_at)
-                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                    ON CONFLICT(offer_hash) DO UPDATE SET last_notified_at = CURRENT_TIMESTAMP
-                    """,
-                    (offer_hash, watch.id, offer.shop, offer.product_name, offer.price_chf),
-                )
+        # Gebündelte Telegram-Nachricht(en) pro Watch senden
+        if pending_alerts:
+            messages = build_watch_alert_messages(watch, pending_alerts)
+            all_sent = True
+            for msg in messages:
+                if not send_telegram(tg_token, tg_chat_id, msg):
+                    all_sent = False
+                    break
+
+            if all_sent:
+                for item in pending_alerts:
+                    offer = item["offer"]
+                    conn.execute(
+                        """
+                        INSERT INTO sent_alerts (offer_hash, watch_id, shop, product_name, price_chf, last_notified_at)
+                        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(offer_hash) DO UPDATE SET last_notified_at = CURRENT_TIMESTAMP
+                        """,
+                        (item["offer_hash"], watch.id, offer.shop, offer.product_name, offer.price_chf),
+                    )
                 conn.commit()
-                log.info("[%s] Telegram-Alarm gesendet: %s", watch.id, offer.product_name)
+                log.info(
+                    "[%s] Telegram-Alarm gesendet: %d Treffer (gebündelt in %d Nachricht(en)).",
+                    watch.id,
+                    len(pending_alerts),
+                    len(messages),
+                )
+            else:
+                log.warning(
+                    "[%s] Telegram-Versand unvollständig – sent_alerts nicht aktualisiert.",
+                    watch.id,
+                )
 
     # Altes Preisverlauf aufräumen (SD-Karte schonen)
     retention_days = settings.history_retention_days
