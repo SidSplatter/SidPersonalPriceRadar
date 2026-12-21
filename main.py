@@ -77,6 +77,26 @@ def init_db(conn: sqlite3.Connection) -> None:
             price_chf REAL NOT NULL,
             last_notified_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS run_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT NOT NULL,
+            duration_s REAL NOT NULL,
+            watches_checked INTEGER NOT NULL,
+            offers_found INTEGER NOT NULL,
+            alerts_sent INTEGER NOT NULL,
+            errors_count INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS source_status (
+            source_id TEXT PRIMARY KEY,
+            last_checked_at TEXT,
+            last_ok_at TEXT,
+            last_error_at TEXT,
+            last_status TEXT,
+            last_error TEXT,
+            consecutive_failures INTEGER DEFAULT 0,
+            last_warning_at TEXT
+        );
         CREATE INDEX IF NOT EXISTS idx_history_watch_date
             ON price_history (watch_id, fetched_at);
         """
@@ -84,6 +104,8 @@ def init_db(conn: sqlite3.Connection) -> None:
     # Automatische Migration für Schema v2
     ensure_column(conn, "price_history", "category", "TEXT")
     ensure_column(conn, "price_history", "source_id", "TEXT")
+    # Migration für source_status (falls Tabelle alt)
+    ensure_column(conn, "source_status", "last_warning_at", "TEXT")
     conn.commit()
 
 
@@ -124,24 +146,122 @@ def make_offer_hash(shop: str, product_name: str, price_chf: float) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def record_source_result(conn: sqlite3.Connection, source_id: str, ok: bool, error: str = "") -> int:
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    row = conn.execute(
+        "SELECT consecutive_failures FROM source_status WHERE source_id = ?",
+        (source_id,),
+    ).fetchone()
+    consec = (row[0] or 0) if row else 0
+    consec = 0 if ok else consec + 1
+    conn.execute(
+        """
+        INSERT INTO source_status (source_id, last_checked_at, last_ok_at, last_error_at, last_status, last_error, consecutive_failures, last_warning_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT last_warning_at FROM source_status WHERE source_id = ?), NULL))
+        ON CONFLICT(source_id) DO UPDATE SET
+            last_checked_at=excluded.last_checked_at,
+            last_ok_at=CASE WHEN excluded.last_status='ok' THEN excluded.last_checked_at ELSE source_status.last_ok_at END,
+            last_error_at=CASE WHEN excluded.last_status='error' THEN excluded.last_checked_at ELSE source_status.last_error_at END,
+            last_status=excluded.last_status,
+            last_error=excluded.last_error,
+            consecutive_failures=excluded.consecutive_failures
+        """,
+        (
+            source_id,
+            now,
+            now if ok else None,
+            None if ok else now,
+            "ok" if ok else "error",
+            "" if ok else str(error)[:500],
+            consec,
+            source_id,
+        ),
+    )
+    conn.commit()
+    return consec
+
+
+def maybe_warn_source_failure(
+    conn: sqlite3.Connection,
+    tg_token: str,
+    tg_chat_id: str,
+    source_id: str,
+    error: str,
+) -> bool:
+    """Sendet Quellen-Warnung mit 24h-Cooldown pro Quelle."""
+    row = conn.execute(
+        "SELECT last_warning_at FROM source_status WHERE source_id = ?",
+        (source_id,),
+    ).fetchone()
+    last_warning_at = row[0] if row else None
+    if last_warning_at:
+        # simple cooldown check via SQLite
+        recent = conn.execute(
+            "SELECT 1 WHERE datetime(?) >= datetime('now', '-24 hours')",
+            (last_warning_at,),
+        ).fetchone()
+        if recent:
+            return False
+    msg = (
+        f"⚠️ <b>Quellen-Warnung:</b> <code>{html.escape(source_id)}</code> ist ausgefallen\n"
+        f"Fehler: {html.escape(str(error)[:300])}"
+    )
+    if send_telegram(tg_token, tg_chat_id, msg):
+        conn.execute(
+            "UPDATE source_status SET last_warning_at = ? WHERE source_id = ?",
+            (time.strftime("%Y-%m-%d %H:%M:%S"), source_id),
+        )
+        conn.commit()
+        log.warning("Quellen-Warnung gesendet: %s (%s)", source_id, error)
+        return True
+    return False
+
+
 # --- Modul 1: Direkte URLs (curl_cffi + BeautifulSoup + Gemini) ---
 def fetch_clean_text(url: str, max_chars: int = 25000) -> str:
-    resp = cffi_requests.get(url, impersonate="chrome", timeout=20)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+    max_attempts = 3
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = cffi_requests.get(url, impersonate="chrome", timeout=20)
+            status = getattr(resp, "status_code", 0) or 0
+            if status in (403, 404):
+                raise RuntimeError(f"HTTP {status} für {url}")
+            if 500 <= status <= 599:
+                raise RuntimeError(f"HTTP {status} für {url}")
+            resp.raise_for_status()
 
-    # Strukturierte JSON-LD Daten sichern, bevor Skripte entfernt werden
-    json_ld_blocks = [
-        tag.get_text(strip=True)
-        for tag in soup.find_all("script", type="application/ld+json")
-    ]
-
-    for tag in soup(["script", "style", "nav", "footer", "header", "svg", "noscript"]):
-        tag.decompose()
-
-    text = " ".join(soup.get_text(separator=" ").split())
-    combined = "\n".join(json_ld_blocks[:3]) + "\n" + text
-    return combined[:max_chars]
+            soup = BeautifulSoup(resp.text, "html.parser")
+            # Strukturierte JSON-LD Daten sichern, bevor Skripte entfernt werden
+            json_ld_blocks = [
+                tag.get_text(strip=True)
+                for tag in soup.find_all("script", type="application/ld+json")
+            ]
+            for tag in soup(["script", "style", "nav", "footer", "header", "svg", "noscript"]):
+                tag.decompose()
+            text = " ".join(soup.get_text(separator=" ").split())
+            combined = "\n".join(json_ld_blocks[:3]) + "\n" + text
+            return combined[:max_chars]
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            is_403_404 = "HTTP 403" in msg or "HTTP 404" in msg
+            is_5xx = any(f"HTTP {c}" in msg for c in range(500, 600))
+            is_timeout = "timeout" in msg.lower() or "timed out" in msg.lower()
+            is_conn = any(k in msg.lower() for k in ["connection", "connect", "dns", "resolve", "network", "curl"])
+            retryable = (is_5xx or is_timeout or is_conn) and not is_403_404
+            if is_403_404:
+                log.warning("Quellenfehler (kein Retry): %s", exc)
+                raise
+            if retryable and attempt < max_attempts:
+                wait_s = 2 * attempt  # 2s, 4s
+                log.warning("HTTP-Abruf fehlgeschlagen (%s), Versuch %d/%d, Retry in %ds: %s", url, attempt, max_attempts, wait_s, exc)
+                time.sleep(wait_s)
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(f"Unbekannter Fehler beim Abruf: {url}")
 
 
 def build_prompt(watch: WatchItem, url: str, page_text: str) -> str:
@@ -191,13 +311,14 @@ def is_transient_gemini_error(exc: Exception) -> bool:
 
 def extract_from_url(
     client: genai.Client, model: str, watch: WatchItem, url: str
-) -> list[ExtractedOffer]:
+) -> tuple[list[ExtractedOffer], str | None]:
+    """Gibt (offers, error) zurück. error=None bedeutet erfolgreicher Abruf/Parse."""
     log.info("Lade URL: %s", url)
     try:
         page_text = fetch_clean_text(url)
     except Exception as exc:
         log.warning("Fehler beim Abruf von %s: %s", url, exc)
-        return []
+        return [], str(exc)
 
     prompt = build_prompt(watch, url, page_text)
 
@@ -217,7 +338,7 @@ def extract_from_url(
             for offer in parsed.offers:
                 if not offer.url:
                     offer.url = url
-            return parsed.offers
+            return parsed.offers, None
         except Exception as exc:
             transient = is_transient_gemini_error(exc)
             if transient and attempt < max_attempts:
@@ -233,8 +354,8 @@ def extract_from_url(
                 time.sleep(wait_s)
                 continue
             log.error("LLM-Extraktion fehlgeschlagen (%s): %s", url, exc)
-            return []
-    return []
+            return [], str(exc)
+    return [], "unknown error"
 
 
 # --- Modul 2: Generische Web-Suche (Gemini Search Grounding) ---
@@ -394,6 +515,14 @@ def main() -> None:
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
 
+    run_started = time.time()
+    run_started_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    watches_checked = 0
+    total_offers_found = 0
+    total_alerts_sent = 0
+    total_errors = 0
+    source_results: dict[str, dict[str, Any]] = {}
+
     for watch in config.watches:
         if not watch.enabled:
             log.info("[%s] Übersprungen (disabled).", watch.id)
@@ -408,32 +537,62 @@ def main() -> None:
 
         offers: list[tuple[str, ExtractedOffer]] = []
 
+        watches_checked += 1
+
         # Modul 1: Direkte URLs (sources + extra_urls)
         for entry in config.resolve_urls(watch):
             source_id = entry["source_id"]
             url = entry["url"]
-            for offer in extract_from_url(client, model, watch, url):
+            extracted, err = extract_from_url(client, model, watch, url)
+            sr = source_results.setdefault(source_id, {"ok": 0, "fail": 0, "errors": []})
+            if err:
+                sr["fail"] += 1
+                sr["errors"].append(str(err)[:300])
+                total_errors += 1
+            else:
+                sr["ok"] += 1
+            for offer in extracted:
                 offers.append((source_id, offer))
             time.sleep(10)
 
         # Modul 2: Generische Web-Suche
         if watch.use_web_search:
-            for offer in search_web_ch(client, model, watch):
-                offers.append(("web_search", offer))
+            try:
+                web_offers = search_web_ch(client, model, watch)
+                for offer in web_offers:
+                    offers.append(("web_search", offer))
+            except Exception as exc:
+                log.warning("[%s] web_search fehlgeschlagen: %s", watch.id, exc)
+                total_errors += 1
 
         # Quelle A: swissgroceries-mcp (CH-Supermärkte/Wochenaktionen)
         if watch.grocery_stores:
             try:
-                mcp_offers = grocery_mcp.query_grocery_offers(
+                mcp_offers, mcp_statuses = grocery_mcp.query_grocery_offers_detailed(
                     watch.effective_search_query(),
                     watch.grocery_stores,
                 )
                 for offer in mcp_offers:
                     offers.append(("grocery_mcp", offer))
+                for chain, st in mcp_statuses.items():
+                    sr = source_results.setdefault(chain, {"ok": 0, "fail": 0, "errors": []})
+                    if st.get("ok"):
+                        sr["ok"] += 1
+                    else:
+                        sr["fail"] += 1
+                        if st.get("error"):
+                            sr["errors"].append(str(st["error"])[:300])
+                        total_errors += 1
             except Exception as exc:
                 log.warning("[%s] grocery_mcp fehlgeschlagen: %s", watch.id, exc)
+                total_errors += 1
+                for chain in watch.grocery_stores:
+                    sr = source_results.setdefault(chain, {"ok": 0, "fail": 0, "errors": []})
+                    sr["fail"] += 1
+                    sr["errors"].append(str(exc)[:300])
 
         log.info("[%s] %d Roh-Angebote gefunden.", watch.id, len(offers))
+        total_offers_found += len(offers)
 
         pending_alerts: list[dict] = []
         seen_hashes: set[str] = set()
@@ -540,6 +699,7 @@ def main() -> None:
                         (item["offer_hash"], watch.id, offer.shop, offer.product_name, offer.price_chf),
                     )
                 conn.commit()
+                total_alerts_sent += len(pending_alerts)
                 log.info(
                     "[%s] Telegram-Alarm gesendet: %d Treffer (gebündelt in %d Nachricht(en)).",
                     watch.id,
@@ -551,6 +711,39 @@ def main() -> None:
                     "[%s] Telegram-Versand unvollständig – sent_alerts nicht aktualisiert.",
                     watch.id,
                 )
+
+    # Quellenstatus speichern + Warnungen bei Komplettausfall
+    for source_id, sr in source_results.items():
+        ok_count = sr.get("ok", 0)
+        fail_count = sr.get("fail", 0)
+        errors = sr.get("errors") or []
+        last_error = errors[-1] if errors else ""
+        if ok_count == 0 and fail_count == 0:
+            continue
+        run_ok = ok_count > 0
+        record_source_result(conn, source_id, run_ok, "" if run_ok else last_error)
+        if ok_count == 0 and fail_count > 0:
+            maybe_warn_source_failure(conn, tg_token, tg_chat_id, source_id, last_error or "unbekannter Fehler")
+
+    # Lauf-Historie speichern
+    finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    duration_s = round(time.time() - run_started, 2)
+    conn.execute(
+        """
+        INSERT INTO run_history (started_at, finished_at, duration_s, watches_checked, offers_found, alerts_sent, errors_count)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            run_started_at,
+            finished_at,
+            duration_s,
+            watches_checked,
+            total_offers_found,
+            total_alerts_sent,
+            total_errors,
+        ),
+    )
+    conn.commit()
 
     # Altes Preisverlauf aufräumen (SD-Karte schonen)
     retention_days = settings.history_retention_days

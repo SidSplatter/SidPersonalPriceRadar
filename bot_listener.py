@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -11,6 +12,8 @@ import httpx
 
 BASE_DIR = Path("/opt/price-agent")
 ENV_PATH = BASE_DIR / ".env"
+DB_PATH = BASE_DIR / "prices.db"
+CONFIG_PATH = BASE_DIR / "config.json"
 VENV_PYTHON = str(BASE_DIR / "venv" / "bin" / "python")
 MAIN_PY = str(BASE_DIR / "main.py")
 POLL_TIMEOUT = 30
@@ -58,6 +61,73 @@ def send_message(token: str, chat_id: str, text: str) -> None:
 def is_command(text: str, command: str) -> bool:
     text = (text or "").strip()
     return text == command or text.startswith(command + "@")
+
+
+def load_active_watch_count() -> int:
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        watches = cfg.get("watches", [])
+        return sum(1 for w in watches if w.get("enabled", True))
+    except Exception:
+        return 0
+
+
+def build_status_message() -> str:
+    lines: list[str] = ["📊 Price-Agent Status"]
+    if not DB_PATH.exists():
+        lines.append("Keine DB gefunden.")
+        return "\n".join(lines)
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        run = conn.execute(
+            """
+            SELECT started_at, finished_at, duration_s, watches_checked, offers_found, alerts_sent, errors_count
+            FROM run_history ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+        if run:
+            lines.append(f"Letzter Lauf: {run['finished_at']} ({run['duration_s']:.1f}s)")
+            lines.append(
+                f"Geprüfte Watches: {run['watches_checked']} | Treffer: {run['offers_found']} | Alerts: {run['alerts_sent']} | Fehler: {run['errors_count']}"
+            )
+        else:
+            lines.append("Letzter Lauf: noch keine run_history vorhanden")
+
+        active = load_active_watch_count()
+        if active:
+            lines.append(f"Aktive Watches (Config): {active}")
+
+        sources = conn.execute(
+            """
+            SELECT source_id, last_status, consecutive_failures, last_error, last_checked_at
+            FROM source_status
+            ORDER BY CASE WHEN last_status='error' THEN 0 ELSE 1 END, source_id
+            """
+        ).fetchall()
+        if sources:
+            lines.append("")
+            lines.append("Quellen:")
+            for s in sources:
+                sid = s["source_id"]
+                status = s["last_status"] or "unbekannt"
+                if status == "ok":
+                    lines.append(f"✅ {sid}: OK ({s['last_checked_at'] or '-'})")
+                else:
+                    err = (s["last_error"] or "unbekannter Fehler").strip()
+                    if len(err) > 120:
+                        err = err[:117] + "..."
+                    lines.append(f"⚠️ {sid}: FEHLER x{s['consecutive_failures'] or 0} ({err})")
+        else:
+            lines.append("Quellen: noch keine Statusdaten")
+    finally:
+        conn.close()
+
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3897] + "..."
+    return text
 
 
 def run_search(token: str, chat_id: str, ignore_cooldown: bool, running: threading.Event) -> None:
@@ -146,6 +216,14 @@ def main() -> None:
                 if chat_id != allowed_chat_id:
                     continue
                 if not text:
+                    continue
+
+                if is_command(text, "/status"):
+                    try:
+                        send_message(token, chat_id, build_status_message())
+                    except Exception as exc:
+                        log.error("/status fehlgeschlagen: %s", exc)
+                        send_message(token, chat_id, f"Status konnte nicht gelesen werden: {exc}")
                     continue
 
                 is_searchnew = is_command(text, "/searchnew")

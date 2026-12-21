@@ -20,14 +20,14 @@ Ein leichtgewichtiger, generischer Preis- und Angebots-Agent für die Schweiz (C
 
 Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der unstrukturierten Text-Extraktion in der Cloud:
 
-1. **Fetcher (Pi):** Lädt Ziel-URLs (Shop-Suchseiten, Preisvergleiche, Deal-Portale) per `curl_cffi` mit Chrome-TLS-Imitation (`impersonate="chrome"`), um WAF-/Bot-Sperren ohne Browser-Overhead (< 30 MB RAM) zu umgehen.
+1. **Fetcher (Pi):** Lädt Ziel-URLs (Shop-Suchseiten, Preisvergleiche, Deal-Portale) per `curl_cffi` mit Chrome-TLS-Imitation (`impersonate="chrome"`), um WAF-/Bot-Sperren ohne Browser-Overhead (< 30 MB RAM) zu umgehen. HTTP-Abrufe nutzen Retry (max. 3 Versuche, Backoff 2s/4s) bei Timeouts/Verbindungsfehlern/5xx; 403/404 werden nicht wiederholt.
 2. **Quelle A (Pi, MCP):** `grocery_mcp.py` startet bei Bedarf `swissgroceries-mcp` (Node.js, stdio JSON-RPC) unter `/opt/price-agent/mcp-groceries`, fragt Produkt-/Aktions-Tools für `grocery_stores` der Watches ab, mappt Treffer mit Preis > 0 direkt in `ExtractedOffer` (ohne Gemini) und beendet den Node-Prozess danach.
 3. **Pre-Filter (Pi):** Extrahiert `<script type="application/ld+json">` und entfernt via `BeautifulSoup4` Skripte, Styles, Navigation, Footer und SVGs. Reduziert HTML auf max. 25'000 Zeichen Reintext.
 4. **Extraktion (Cloud-LLM):** `gemini-3.5-flash-lite` (über `google-genai`) extrahiert Angebote strikt typisiert in ein Pydantic-Schema (`OfferList` → `ExtractedOffer`: `shop`, `product_name`, `price_chf`, `quantity_value`, `quantity_unit`, `url`).
 5. **Normierung & Filter (Pi):** Preisberechnungen (`CHF/kg`, `CHF/l`, `CHF/m`, `CHF/Stück`) erfolgen **ausschliesslich in Python** (`normalize_price`), niemals durch das LLM. `include_keywords` (mit `include_match_mode: all|any`), `exclude_keywords`, `min_price` und `enabled` werden in Python ausgewertet. Transiente Gemini-503/Serverfehler werden in `extract_from_url()` bis 3× mit Backoff (3s/6s) wiederholt.
-6. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft (Shop/Produktname werden dafür alphanumerisch normalisiert). Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert). Alte `price_history`-Einträge werden automatisch nach `history_retention_days` bereinigt.
-7. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API. Treffer werden pro Watch gebündelt (sortiert nach normiertem Preis), mit historischem Tiefstpreis-Hinweis (`🔥 Neuer Tiefstpreis!`) bei neuem Rekord. `sent_alerts` wird erst nach erfolgreichem Versand aktualisiert; lange Nachrichten werden am 4096-Zeichen-Limit sauber gesplittet.
-8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`. Während einer laufenden Suche werden weitere Befehle abgewiesen.
+6. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft (Shop/Produktname werden dafür alphanumerisch normalisiert). Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert). Alte `price_history`-Einträge werden automatisch nach `history_retention_days` bereinigt. Pro Lauf/Quelle werden Statusdaten in `run_history` und `source_status` gespeichert.
+7. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API. Treffer werden pro Watch gebündelt (sortiert nach normiertem Preis), mit historischem Tiefstpreis-Hinweis (`🔥 Neuer Tiefstpreis!`) bei neuem Rekord. `sent_alerts` wird erst nach erfolgreichem Versand aktualisiert; lange Nachrichten werden am 4096-Zeichen-Limit sauber gesplittet. Bei komplettem Quellen-Ausfall sendet `main.py` eine ⚠️ Quellen-Warnung (24h-Cooldown pro Quelle).
+8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`, `/status` liest Lauf-/Quellenstatus direkt aus `prices.db`. Während einer laufenden Suche werden weitere Suchbefehle abgewiesen.
 
 ---
 
@@ -104,7 +104,7 @@ ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 ## 8. Offene Ideen & nächste Schritte
 [x] Preisnormalisierung & Deduplizierung in SQLite umsetzen (normalize_price in Python; robuster alphanumerischer offer_hash; `history_retention_days`-Cleanup)
 [x] Benachrichtigungslogik (historischer Tiefstpreis-Hinweis, gebündelte Watch-Nachrichten, 4096-Split, `sent_alerts` erst nach erfolgreichem Versand)
-[ ] Fehlerbehandlung, Logging und Retry-Logik für Netzwerkfehler
+[x] Fehlerbehandlung, Logging und Retry-Logik für Netzwerkfehler (curl_cffi Retry 2s/4s, 403/404 kein Retry; `run_history`/`source_status`; Quellen-Ausfallwarnung mit 24h-Cooldown; `/status` im Bot)
 [ ] Alles bisherige funktioniert, als Version 1.0.0 einen Meilenstein erreicht.
 
 ---

@@ -273,27 +273,33 @@ def _map_promotion(promo: dict[str, Any]) -> ExtractedOffer | None:
     )
 
 
-def query_grocery_offers(
+def query_grocery_offers_detailed(
     query: str,
     stores: list[str],
     *,
     timeout: float = 60.0,
     include_promotions: bool = True,
     limit: int = 20,
-) -> list[ExtractedOffer]:
-    """Fragt swissgroceries-mcp nach Produkten/Aktionen ab und mappt auf ExtractedOffer."""
+) -> tuple[list[ExtractedOffer], dict[str, dict[str, Any]]]:
+    """Fragt swissgroceries-mcp ab und liefert (offers, store_statuses).
+
+    store_statuses: {chain: {"ok": bool, "error": str, "offers": int}}
+    """
     chains = [s.strip().lower() for s in stores if s and s.strip().lower() in KNOWN_STORES]
-    # Deduplizieren, Reihenfolge behalten
     seen: set[str] = set()
     chains = [c for c in chains if not (c in seen or seen.add(c))]
+    statuses: dict[str, dict[str, Any]] = {c: {"ok": False, "error": "", "offers": 0} for c in chains}
     if not chains:
-        return []
+        return [], statuses
 
     command = _server_command()
     server_path = Path(command[-1]) if command else None
     if server_path and server_path.suffix == ".js" and not server_path.exists():
-        log.warning("swissgroceries-mcp nicht gefunden (%s) – Quelle A übersprungen.", server_path)
-        return []
+        msg = f"swissgroceries-mcp nicht gefunden ({server_path})"
+        log.warning("%s – Quelle A übersprungen.", msg)
+        for c in chains:
+            statuses[c]["error"] = msg
+        return [], statuses
 
     offers: list[ExtractedOffer] = []
     try:
@@ -305,22 +311,29 @@ def query_grocery_offers(
                     {"query": query, "chains": chains, "limit": limit},
                 )
                 by_chain = result.get("byChain") or {}
-                for chain, products in by_chain.items():
-                    if not isinstance(products, list):
-                        continue
-                    for product in products:
-                        mapped = _map_product(product)
-                        if mapped:
-                            offers.append(mapped)
-                for err in result.get("errors") or []:
-                    if isinstance(err, dict):
-                        log.warning(
-                            "grocery_mcp search_products Fehler [%s]: %s",
-                            err.get("chain"),
-                            err.get("reason") or err.get("code"),
-                        )
+                errors = {(e.get("chain") or "").lower(): (e.get("reason") or e.get("code") or "error")
+                          for e in (result.get("errors") or []) if isinstance(e, dict)}
+                for chain in chains:
+                    chain_err = errors.get(chain)
+                    products = by_chain.get(chain)
+                    if chain_err:
+                        statuses[chain]["ok"] = False
+                        statuses[chain]["error"] = str(chain_err)
+                    else:
+                        # Kette hat geantwortet (auch leere Liste = ok)
+                        statuses[chain]["ok"] = True
+                        statuses[chain]["error"] = ""
+                    if isinstance(products, list):
+                        for product in products:
+                            mapped = _map_product(product)
+                            if mapped:
+                                offers.append(mapped)
+                                statuses.setdefault(chain, {"ok": True, "error": "", "offers": 0})
+                                statuses[chain]["offers"] += 1
             except Exception as exc:
                 log.warning("grocery_mcp search_products fehlgeschlagen (%s): %s", query, exc)
+                for c in chains:
+                    statuses[c]["error"] = str(exc)[:300]
 
             # 2) Promotions/Aktionen
             if include_promotions:
@@ -329,7 +342,6 @@ def query_grocery_offers(
                         "get_promotions",
                         {"chains": chains, "query": query},
                     )
-                    # get_promotions gibt eine Liste zurück (oder evtl. Objekt)
                     promo_list: list[Any]
                     if isinstance(promos, list):
                         promo_list = promos
@@ -338,22 +350,48 @@ def query_grocery_offers(
                     elif isinstance(promos, dict) and isinstance(promos.get("results"), list):
                         promo_list = promos["results"]
                     else:
-                        # Manche Server wrappen als {"_text": ...} oder unerwartet
                         promo_list = []
                     for promo in promo_list:
                         mapped = _map_promotion(promo)
                         if mapped:
                             offers.append(mapped)
+                            c = str(promo.get("chain") or "").lower()
+                            if c in statuses:
+                                statuses[c]["offers"] += 1
+                    # promotions call succeeded -> mark chains without explicit search error as ok
+                    for c in chains:
+                        if not statuses[c]["error"]:
+                            statuses[c]["ok"] = True
                 except Exception as exc:
                     log.warning("grocery_mcp get_promotions fehlgeschlagen (%s): %s", query, exc)
+                    # don't mark as failed if search already succeeded
     except FileNotFoundError:
-        log.warning("Node/MCP nicht verfügbar (%s) – Quelle A übersprungen.", command)
+        msg = f"Node/MCP nicht verfügbar ({command})"
+        log.warning("%s – Quelle A übersprungen.", msg)
+        for c in chains:
+            statuses[c]["error"] = msg
     except Exception as exc:
         log.warning("grocery_mcp fehlgeschlagen (%s): %s", query, exc)
+        for c in chains:
+            statuses[c]["error"] = str(exc)[:300]
 
-    # Nur Treffer mit Preis > 0 (Mapping filtert schon, hier defensive)
     offers = [o for o in offers if o.price_chf > 0]
     log.info("grocery_mcp: %d Angebote für '%s' (%s)", len(offers), query, ",".join(chains))
+    return offers, statuses
+
+
+def query_grocery_offers(
+    query: str,
+    stores: list[str],
+    *,
+    timeout: float = 60.0,
+    include_promotions: bool = True,
+    limit: int = 20,
+) -> list[ExtractedOffer]:
+    """Kompatibler Wrapper."""
+    offers, _ = query_grocery_offers_detailed(
+        query, stores, timeout=timeout, include_promotions=include_promotions, limit=limit
+    )
     return offers
 
 
