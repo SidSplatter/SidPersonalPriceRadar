@@ -9,14 +9,16 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Optional
 
 import httpx
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 from google import genai
 from google.genai import types
-from pydantic import BaseModel, Field
+
+from models import AppConfig, ExtractedOffer, OfferList, WatchItem
+import grocery_mcp
 
 # --- Pfade & Logging ---
 BASE_DIR = Path("/opt/price-agent")
@@ -32,26 +34,6 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("price-agent")
 
 
-# --- Datenmodelle ---
-class ExtractedOffer(BaseModel):
-    shop: str = Field(description="Name des Schweizer Shops oder Händlers")
-    product_name: str = Field(description="Vollständiger Produktname inkl. Packungsgrösse")
-    price_chf: float = Field(description="Gesamtpreis in CHF als Zahl")
-    quantity_value: float = Field(
-        default=1.0,
-        description="Gesamtmenge (z.B. 1.0 für 1 Stück, 4080 für 48x85g, 9.0 für 6x1.5L)",
-    )
-    quantity_unit: Literal["piece", "kg", "g", "l", "ml"] = Field(
-        default="piece",
-        description="Einheit der extrahierten Menge",
-    )
-    url: str = Field(default="", description="Direktlink zum Angebot oder zur Suchseite")
-
-
-class OfferList(BaseModel):
-    offers: list[ExtractedOffer] = Field(default_factory=list)
-
-
 # --- Hilfsfunktionen ---
 def load_env(path: Path) -> None:
     """Lädt .env-Variablen für manuelle Testläufe (systemd nutzt EnvironmentFile)."""
@@ -63,6 +45,12 @@ def load_env(path: Path) -> None:
             continue
         key, val = line.split("=", 1)
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+def ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -93,6 +81,9 @@ def init_db(conn: sqlite3.Connection) -> None:
             ON price_history (watch_id, fetched_at);
         """
     )
+    # Automatische Migration für Schema v2
+    ensure_column(conn, "price_history", "category", "TEXT")
+    ensure_column(conn, "price_history", "source_id", "TEXT")
     conn.commit()
 
 
@@ -113,6 +104,13 @@ def normalize_price(
         if qty_unit == "l":
             return round(price_chf / qty, 2)
         if qty_unit == "ml":
+            return round(price_chf / (qty / 1000.0), 2)
+    if target_unit == "m":
+        if qty_unit == "m":
+            return round(price_chf / qty, 2)
+        if qty_unit == "cm":
+            return round(price_chf / (qty / 100.0), 2)
+        if qty_unit == "mm":
             return round(price_chf / (qty / 1000.0), 2)
     return None
 
@@ -142,8 +140,53 @@ def fetch_clean_text(url: str, max_chars: int = 25000) -> str:
     return combined[:max_chars]
 
 
+def build_prompt(watch: WatchItem, url: str, page_text: str) -> str:
+    lines = [
+        f"Extrahiere alle aktuellen Schweizer Angebote in CHF für das gesuchte Produkt: '{watch.query}'.",
+        f"Kategorie: {watch.category}",
+        f"Quelle-URL: {url}",
+    ]
+    if watch.include_keywords:
+        lines.append(
+            "Relevante Keywords (Produkt muss dazu passen): "
+            + ", ".join(watch.include_keywords)
+        )
+    if watch.exclude_keywords:
+        lines.append("Auszuschliessen: " + ", ".join(watch.exclude_keywords))
+    if watch.llm_hint:
+        lines.append(f"Hinweis: {watch.llm_hint}")
+    lines.extend(
+        [
+            "Ignoriere Zubehör oder unpassende Produkte. Falls kein Preis in CHF sichtbar ist, gib eine leere Liste zurück.",
+            "Rechne Multipacks in die Gesamtmenge um (z.B. 6x1.5L -> quantity_value=9.0, quantity_unit='l').",
+            "",
+            "SEITENINHALT:",
+            page_text,
+        ]
+    )
+    return "\n".join(lines)
+
+
+def is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    transient_markers = [
+        "503",
+        "UNAVAILABLE",
+        "429",
+        "RESOURCE_EXHAUSTED",
+        "RATE LIMIT",
+        "TEMPORARILY",
+        "HIGH DEMAND",
+        "INTERNAL",
+        "500",
+        "502",
+        "504",
+    ]
+    return any(marker in msg for marker in transient_markers)
+
+
 def extract_from_url(
-    client: genai.Client, model: str, watch: dict, url: str
+    client: genai.Client, model: str, watch: WatchItem, url: str
 ) -> list[ExtractedOffer]:
     log.info("Lade URL: %s", url)
     try:
@@ -152,47 +195,66 @@ def extract_from_url(
         log.warning("Fehler beim Abruf von %s: %s", url, exc)
         return []
 
-    prompt = (
-        f"Extrahiere alle aktuellen Schweizer Angebote in CHF für das gesuchte Produkt: '{watch['query']}'.\n"
-        f"Quelle-URL: {url}\n"
-        f"Ignoriere Zubehör oder unpassende Produkte. Falls kein Preis in CHF sichtbar ist, gib eine leere Liste zurück.\n"
-        f"Rechne Multipacks in die Gesamtmenge um (z.B. 6x1.5L -> quantity_value=9.0, quantity_unit='l').\n\n"
-        f"SEITENINHALT:\n{page_text}"
-    )
+    prompt = build_prompt(watch, url, page_text)
 
-    try:
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=OfferList,
-                temperature=0.0,
-            ),
-        )
-        parsed = OfferList.model_validate_json(response.text)
-        for offer in parsed.offers:
-            if not offer.url:
-                offer.url = url
-        return parsed.offers
-    except Exception as exc:
-        log.error("LLM-Extraktion fehlgeschlagen (%s): %s", url, exc)
-        return []
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=OfferList,
+                    temperature=0.0,
+                ),
+            )
+            parsed = OfferList.model_validate_json(response.text)
+            for offer in parsed.offers:
+                if not offer.url:
+                    offer.url = url
+            return parsed.offers
+        except Exception as exc:
+            transient = is_transient_gemini_error(exc)
+            if transient and attempt < max_attempts:
+                wait_s = 3 * (2 ** (attempt - 1))  # 3s, 6s
+                log.warning(
+                    "LLM-Extraktion transient fehlgeschlagen (%s), Versuch %d/%d, Retry in %ds: %s",
+                    url,
+                    attempt,
+                    max_attempts,
+                    wait_s,
+                    exc,
+                )
+                time.sleep(wait_s)
+                continue
+            log.error("LLM-Extraktion fehlgeschlagen (%s): %s", url, exc)
+            return []
+    return []
 
 
 # --- Modul 2: Generische Web-Suche (Gemini Search Grounding) ---
 def search_web_ch(
-    client: genai.Client, model: str, watch: dict
+    client: genai.Client, model: str, watch: WatchItem
 ) -> list[ExtractedOffer]:
-    log.info("Starte Web-Suche (CH) für: %s", watch["query"])
+    log.info("Starte Web-Suche (CH) für: %s", watch.query)
     prompt = (
-        f"Suche nach aktuellen Angeboten und Aktionen in der Schweiz (in CHF) für: '{watch['query']}'.\n"
-        f"Berücksichtige Schweizer Online-Shops (z.B. Galaxus, Digitec, Brack, Fressnapf, 3DJake) "
-        f"sowie aktuelle Schweizer Wochenaktionen (Aldi Suisse, Lidl, Coop, Migros, Denner).\n"
-        f"Antworte AUSSCHLIESSLICH mit einem validen JSON-Objekt nach diesem Schema (ohne Markdown-Erklärung):\n"
-        f'{{"offers": [{{"shop": "Name", "product_name": "Name inkl. Menge", "price_chf": 12.90, '
-        f'"quantity_value": 1.0, "quantity_unit": "piece|kg|g|l|ml", "url": "https://..."}}]}}\n'
-        f"Gib nur verifizierte, aktuell gefundene Preise zurück. Keine geschätzten Preise."
+        f"Suche nach aktuellen Angeboten und Aktionen in der Schweiz (in CHF) für: '{watch.query}'.\n"
+        f"Kategorie: {watch.category}\n"
+    )
+    if watch.include_keywords:
+        prompt += "Relevante Keywords: " + ", ".join(watch.include_keywords) + "\n"
+    if watch.exclude_keywords:
+        prompt += "Auszuschliessen: " + ", ".join(watch.exclude_keywords) + "\n"
+    if watch.llm_hint:
+        prompt += f"Hinweis: {watch.llm_hint}\n"
+    prompt += (
+        "Berücksichtige Schweizer Online-Shops (z.B. Galaxus, Digitec, Brack, Fressnapf, 3DJake) "
+        "sowie aktuelle Schweizer Wochenaktionen (Aldi Suisse, Lidl, Coop, Migros, Denner).\n"
+        "Antworte AUSSCHLIESSLICH mit einem validen JSON-Objekt nach diesem Schema (ohne Markdown-Erklärung):\n"
+        '{"offers": [{"shop": "Name", "product_name": "Name inkl. Menge", "price_chf": 12.90, '
+        '"quantity_value": 1.0, "quantity_unit": "piece|kg|g|l|ml|m|cm|mm", "url": "https://..."}]}\n'
+        "Gib nur verifizierte, aktuell gefundene Preise zurück. Keine geschätzten Preise."
     )
 
     try:
@@ -207,12 +269,12 @@ def search_web_ch(
         raw = response.text or ""
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
-            log.warning("Kein JSON in Search-Antwort für '%s'", watch["query"])
+            log.warning("Kein JSON in Search-Antwort für '%s'", watch.query)
             return []
         parsed = OfferList.model_validate_json(match.group(0))
         return parsed.offers
     except Exception as exc:
-        log.error("Web-Suche fehlgeschlagen (%s): %s", watch["query"], exc)
+        log.error("Web-Suche fehlgeschlagen (%s): %s", watch.query, exc)
         return []
 
 
@@ -255,41 +317,69 @@ def main() -> None:
         log.error("Fehlende Umgebungsvariablen in .env (GEMINI_API_KEY / TELEGRAM_*).")
         return
 
-    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    settings = config.get("settings", {})
-    model = settings.get("llm_model", "gemini-3.5-flash-lite")
-    cooldown_days = int(settings.get("alert_cooldown_days", 7))
+    raw_config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    config = AppConfig.model_validate(raw_config)
+    settings = config.settings
+    model = settings.llm_model
+    cooldown_days = settings.alert_cooldown_days
 
     client = genai.Client(api_key=api_key)
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
 
-    for watch in config.get("watches", []):
-        watch_id = watch["id"]
-        target_price = float(watch["target_price"])
-        target_unit = watch.get("unit", "piece")
-        excludes = [kw.lower() for kw in watch.get("exclude_keywords", [])]
+    for watch in config.watches:
+        if not watch.enabled:
+            log.info("[%s] Übersprungen (disabled).", watch.id)
+            continue
 
-        offers: list[ExtractedOffer] = []
+        offers: list[tuple[str, ExtractedOffer]] = []
 
-        # Modul 1: Direkte URLs
-        for url in watch.get("urls", []):
-            offers.extend(extract_from_url(client, model, watch, url))
+        # Modul 1: Direkte URLs (sources + extra_urls)
+        for entry in config.resolve_urls(watch):
+            source_id = entry["source_id"]
+            url = entry["url"]
+            for offer in extract_from_url(client, model, watch, url):
+                offers.append((source_id, offer))
             time.sleep(10)
 
         # Modul 2: Generische Web-Suche
-        if watch.get("use_web_search", False):
-            offers.extend(search_web_ch(client, model, watch))
+        if watch.use_web_search:
+            for offer in search_web_ch(client, model, watch):
+                offers.append(("web_search", offer))
 
-        log.info("[%s] %d Roh-Angebote gefunden.", watch_id, len(offers))
+        # Quelle A: swissgroceries-mcp (CH-Supermärkte/Wochenaktionen)
+        if watch.grocery_stores:
+            try:
+                mcp_offers = grocery_mcp.query_grocery_offers(
+                    watch.effective_search_query(),
+                    watch.grocery_stores,
+                )
+                for offer in mcp_offers:
+                    offers.append(("grocery_mcp", offer))
+            except Exception as exc:
+                log.warning("[%s] grocery_mcp fehlgeschlagen: %s", watch.id, exc)
 
-        for offer in offers:
+        log.info("[%s] %d Roh-Angebote gefunden.", watch.id, len(offers))
+
+        for source_id, offer in offers:
             name_lower = offer.product_name.lower()
-            if any(ex in name_lower for ex in excludes):
+            haystack = f"{offer.shop.lower()} {name_lower}"
+
+            if watch.include_keywords:
+                kws = [kw.lower() for kw in watch.include_keywords]
+                if watch.include_match_mode == "all":
+                    matched = all(kw in haystack for kw in kws)
+                else:
+                    matched = any(kw in haystack for kw in kws)
+                if not matched:
+                    continue
+            if any(ex.lower() in name_lower for ex in watch.exclude_keywords):
+                continue
+            if offer.price_chf < watch.min_price:
                 continue
 
             norm_price = normalize_price(
-                offer.price_chf, offer.quantity_value, offer.quantity_unit, target_unit
+                offer.price_chf, offer.quantity_value, offer.quantity_unit, watch.unit
             )
             if norm_price is None:
                 continue
@@ -298,25 +388,27 @@ def main() -> None:
             conn.execute(
                 """
                 INSERT INTO price_history
-                (watch_id, shop, product_name, price_chf, quantity_value, quantity_unit, normalized_price, normalized_unit, url)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (watch_id, category, source_id, shop, product_name, price_chf, quantity_value, quantity_unit, normalized_price, normalized_unit, url)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    watch_id,
+                    watch.id,
+                    watch.category,
+                    source_id,
                     offer.shop,
                     offer.product_name,
                     offer.price_chf,
                     offer.quantity_value,
                     offer.quantity_unit,
                     norm_price,
-                    target_unit,
+                    watch.unit,
                     offer.url,
                 ),
             )
             conn.commit()
 
             # Zielpreis-Prüfung
-            if norm_price > target_price:
+            if norm_price > watch.target_price:
                 continue
 
             # Anti-Spam-Prüfung (SQLite)
@@ -332,17 +424,19 @@ def main() -> None:
                 ).fetchone()
 
                 if row:
-                    log.info("[%s] Bereits gemeldet (Cooldown): %s", watch_id, offer.product_name)
+                    log.info("[%s] Bereits gemeldet (Cooldown): %s", watch.id, offer.product_name)
                     continue
 
             # Telegram-Nachricht senden
-            unit_label = {"piece": "Stk.", "kg": "kg", "l": "L"}.get(target_unit, target_unit)
+            unit_label = {"piece": "Stk.", "kg": "kg", "l": "L", "m": "m"}.get(
+                watch.unit, watch.unit
+            )
             msg = (
-                f"<b>Preis-Alarm: {html.escape(watch['name'])}</b>\n"
+                f"<b>Preis-Alarm: {html.escape(watch.name)}</b>\n"
                 f"Shop: {html.escape(offer.shop)}\n"
                 f"Produkt: {html.escape(offer.product_name)}\n"
                 f"Preis: <b>CHF {offer.price_chf:.2f}</b> "
-                f"(normiert: CHF {norm_price:.2f} / {unit_label}, Ziel: ≤ {target_price:.2f})\n"
+                f"(normiert: CHF {norm_price:.2f} / {unit_label}, Ziel: ≤ {watch.target_price:.2f})\n"
             )
             if offer.url:
                 msg += f'<a href="{html.escape(offer.url)}">Zum Angebot</a>'
@@ -354,10 +448,10 @@ def main() -> None:
                     VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ON CONFLICT(offer_hash) DO UPDATE SET last_notified_at = CURRENT_TIMESTAMP
                     """,
-                    (offer_hash, watch_id, offer.shop, offer.product_name, offer.price_chf),
+                    (offer_hash, watch.id, offer.shop, offer.product_name, offer.price_chf),
                 )
                 conn.commit()
-                log.info("[%s] Telegram-Alarm gesendet: %s", watch_id, offer.product_name)
+                log.info("[%s] Telegram-Alarm gesendet: %s", watch.id, offer.product_name)
 
     conn.close()
     log.info("Durchlauf abgeschlossen.")
@@ -365,4 +459,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

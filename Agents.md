@@ -21,12 +21,13 @@ Ein leichtgewichtiger, generischer Preis- und Angebots-Agent für die Schweiz (C
 Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der unstrukturierten Text-Extraktion in der Cloud:
 
 1. **Fetcher (Pi):** Lädt Ziel-URLs (Shop-Suchseiten, Preisvergleiche, Deal-Portale) per `curl_cffi` mit Chrome-TLS-Imitation (`impersonate="chrome"`), um WAF-/Bot-Sperren ohne Browser-Overhead (< 30 MB RAM) zu umgehen.
-2. **Pre-Filter (Pi):** Extrahiert `<script type="application/ld+json">` und entfernt via `BeautifulSoup4` Skripte, Styles, Navigation, Footer und SVGs. Reduziert HTML auf max. 25'000 Zeichen Reintext.
-3. **Extraktion (Cloud-LLM):** `gemini-3.5-flash-lite` (über `google-genai`) extrahiert Angebote strikt typisiert in ein Pydantic-Schema (`OfferList` → `ExtractedOffer`: `shop`, `product_name`, `price_chf`, `quantity_value`, `quantity_unit`, `url`).
-4. **Normierung & Filter (Pi):** Preisberechnungen (`CHF/kg`, `CHF/l`, `CHF/Stück`) erfolgen **ausschliesslich in Python** (`normalize_price`), niemals durch das LLM. `exclude_keywords` filtern Fehltreffer aus.
-5. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft. Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert).
-6. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API.
-7. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`. Während einer laufenden Suche werden weitere Befehle abgewiesen.
+2. **Quelle A (Pi, MCP):** `grocery_mcp.py` startet bei Bedarf `swissgroceries-mcp` (Node.js, stdio JSON-RPC) unter `/opt/price-agent/mcp-groceries`, fragt Produkt-/Aktions-Tools für `grocery_stores` der Watches ab, mappt Treffer mit Preis > 0 direkt in `ExtractedOffer` (ohne Gemini) und beendet den Node-Prozess danach.
+3. **Pre-Filter (Pi):** Extrahiert `<script type="application/ld+json">` und entfernt via `BeautifulSoup4` Skripte, Styles, Navigation, Footer und SVGs. Reduziert HTML auf max. 25'000 Zeichen Reintext.
+4. **Extraktion (Cloud-LLM):** `gemini-3.5-flash-lite` (über `google-genai`) extrahiert Angebote strikt typisiert in ein Pydantic-Schema (`OfferList` → `ExtractedOffer`: `shop`, `product_name`, `price_chf`, `quantity_value`, `quantity_unit`, `url`).
+5. **Normierung & Filter (Pi):** Preisberechnungen (`CHF/kg`, `CHF/l`, `CHF/m`, `CHF/Stück`) erfolgen **ausschliesslich in Python** (`normalize_price`), niemals durch das LLM. `include_keywords` (mit `include_match_mode: all|any`), `exclude_keywords`, `min_price` und `enabled` werden in Python ausgewertet. Transiente Gemini-503/Serverfehler werden in `extract_from_url()` bis 3× mit Backoff (3s/6s) wiederholt.
+6. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft. Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert).
+7. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API.
+8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`. Während einer laufenden Suche werden weitere Befehle abgewiesen.
 
 ---
 
@@ -34,6 +35,7 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
 
 * **OS:** DietPi 64-bit (ARMv8 / `aarch64`), `DietPi-RAMlog` aktiv, Swapfile (512–1024 MB).
 * **Runtime:** Python 3.13 nativ in `/opt/price-agent/venv` (kein Docker zur RAM-Einsparung).
+* **Node.js:** Node.js 20 LTS (`node`/`npm`) für `swissgroceries-mcp` (Quelle A), lokal installiert unter `/opt/price-agent/mcp-groceries`.
 * **Python-Pakete (im `venv`):**
   * `curl_cffi` (HTTP-Client mit Browser-TLS-Fingerprint)
   * `beautifulsoup4` (HTML-Bereinigung & JSON-LD-Extraktion)
@@ -56,7 +58,9 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
      --exclude '__pycache__' --exclude '*.pyc' \
      --exclude '*.db' --exclude 'data/' \
      --exclude '.env' --exclude 'logs/' \
-     ./ raspi-preisagent:/opt/price-agent /s
+     --exclude 'mcp-groceries/' --exclude 'node_modules/' \
+     ./ raspi-preisagent:/opt/price-agent/
+   ```
 
 ---
 
@@ -95,8 +99,8 @@ ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 ---
 
 ## 8. Offene Ideen & nächste Schritte
-[ ] Datenmodell/Konfiguration für beliebige Produktkategorien und Suchbegriffe festziehen
-[ ] Parser/Module für Angebotsprospekte (Quelle A) anbinden
+[x] Datenmodell/Konfiguration für beliebige Produktkategorien und Suchbegriffe festziehen (Schema v2: `sources`-Templates + `watches` mit `enabled/category/min_price/include_keywords/llm_hint/sources/extra_urls`)
+[x] Parser/Module für Angebotsprospekte (Quelle A) anbinden — `swissgroceries-mcp` (Node/MCP, stdio) via `grocery_mcp.py`; pro Watch optional `grocery_stores`
 [ ] Scraper/Abfragen für feste Shops (Quelle B) anbinden
 [ ] Preisnormalisierung & Deduplizierung in SQLite umsetzen
 [ ] Benachrichtigungslogik (z. B. Telegram bei neuem Tiefpreis / Schwellenwert)
@@ -110,13 +114,16 @@ ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 ```text
 /opt/price-agent/
 ├── venv/           # Isolierte Python-Umgebung
+├── mcp-groceries/  # Node-Installation swissgroceries-mcp (Quelle A, nicht per rsync löschen)
 ├── systemd/        # systemd-Units (Repo-Vorlagen)
 │   ├── price-agent.service
 │   ├── price-agent.timer
 │   └── price-agent-bot.service
 ├── main.py         # Hauptskript (Fetcher, LLM-Extraktion, SQLite, Telegram)
+├── models.py       # Pydantic-Schema (Config v2 + Offer-Modelle)
+├── grocery_mcp.py  # MCP-Bridge zu swissgroceries-mcp (Quelle A)
 ├── bot_listener.py # Telegram-Long-Polling für /search und /searchnew
-├── config.json     # Generische Watchlist (Suchbegriffe, Zielpreise, Einheiten, URLs)
+├── config.json     # Konfiguration Schema v2 (sources + watches)
 ├── prices.db       # SQLite-Datenbank (Tabellen: price_history, sent_alerts)
 └── .env            # Zugangsdaten (chmod 600): GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 
