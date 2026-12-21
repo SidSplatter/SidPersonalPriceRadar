@@ -36,7 +36,7 @@
       "id": "petg_filament",
       "name": "PETG-CF Filament 1kg",
       "query": "Elegoo PETG-CF 1.75mm",
-      "category": "3d-printing",
+      "category": "3d-druck",
       "enabled": true,
       "min_price": 0,
       "target_price": 22.0,
@@ -49,20 +49,18 @@
         "250g"
       ],
       "llm_hint": "Nur 1kg-Spulen PETG-CF (kein Refill, kein 250g). Preis pro Spule/1kg.",
-      "sources": [
-        "3djake"
-      ],
+      "sources": null,
       "extra_urls": [],
       "search_query": "Elegoo PETG-CF",
       "use_web_search": false,
-      "grocery_stores": [],
+      "grocery_stores": null,
       "include_match_mode": "all"
     },
     {
       "id": "akkuschrauber_makita",
       "name": "Makita 18V Akkuschrauber",
       "query": "Makita DDF484Z",
-      "category": "tools",
+      "category": "werkzeug",
       "enabled": true,
       "min_price": 0,
       "target_price": 130.0,
@@ -76,23 +74,20 @@
         "Koffer ohne"
       ],
       "llm_hint": "Nur neue Makita DDF484Z (oder DDF484) Angebote in CHF, keine Defekt-/Gebrauchtware.",
-      "sources": [
-        "toppreise",
-        "brack"
-      ],
+      "sources": null,
       "extra_urls": [
         "https://www.preispirat.ch/?s=Makita"
       ],
       "use_web_search": false,
       "search_query": "Makita DDF484Z",
-      "grocery_stores": [],
+      "grocery_stores": null,
       "include_match_mode": "all"
     },
     {
       "id": "coca_cola",
       "name": "Coca-Cola Aktion",
       "query": "Coca Cola 1.5L",
-      "category": "groceries",
+      "category": "nahrung",
       "enabled": true,
       "min_price": 0,
       "target_price": 1.1,
@@ -106,27 +101,18 @@
         "Light"
       ],
       "llm_hint": "Nur reguläre Coca-Cola (kein Zero/Light). Preis pro Flasche/Liter beachten.",
-      "sources": [
-        "lidl",
-        "preispirat"
-      ],
+      "sources": null,
       "extra_urls": [],
       "search_query": "Coca Cola",
       "use_web_search": false,
-      "grocery_stores": [
-        "migros",
-        "coop",
-        "aldi",
-        "lidl",
-        "denner"
-      ],
+      "grocery_stores": null,
       "include_match_mode": "any"
     },
     {
       "id": "knutwiler_schnitzwasser",
       "name": "Knutwiler Schnitzwasser",
       "query": "Knutwiler Schnitzwasser",
-      "category": "groceries",
+      "category": "nahrung",
       "enabled": true,
       "min_price": 0,
       "target_price": 1.5,
@@ -137,27 +123,17 @@
       ],
       "exclude_keywords": [],
       "llm_hint": "Nur Knutwiler Schnitzwasser. Preis pro Liter vergleichen.",
-      "sources": [
-        "toppreise",
-        "brack",
-        "lidl"
-      ],
+      "sources": null,
       "extra_urls": [],
       "use_web_search": false,
-      "grocery_stores": [
-        "migros",
-        "coop",
-        "aldi",
-        "lidl",
-        "denner"
-      ],
+      "grocery_stores": null,
       "include_match_mode": "all"
     },
     {
       "id": "knutwiler_himbeerwasser",
       "name": "Knutwiler Himbeerwasser",
       "query": "Knutwiler Himbeerwasser",
-      "category": "groceries",
+      "category": "nahrung",
       "enabled": true,
       "min_price": 0,
       "target_price": 1.5,
@@ -168,27 +144,17 @@
       ],
       "exclude_keywords": [],
       "llm_hint": "Nur Knutwiler Himbeerwasser. Preis pro Liter vergleichen.",
-      "sources": [
-        "toppreise",
-        "brack",
-        "lidl"
-      ],
+      "sources": null,
       "extra_urls": [],
       "use_web_search": false,
-      "grocery_stores": [
-        "migros",
-        "coop",
-        "aldi",
-        "lidl",
-        "denner"
-      ],
+      "grocery_stores": null,
       "include_match_mode": "all"
     },
     {
       "id": "elegoo_pla_basic_refill",
       "name": "Elegoo PLA Basic Refill",
       "query": "Elegoo PLA Basic Refill 1.75mm",
-      "category": "3d-printing",
+      "category": "3d-druck",
       "enabled": true,
       "min_price": 5.0,
       "target_price": 11.0,
@@ -202,20 +168,18 @@
         "250g"
       ],
       "llm_hint": "Nur Elegoo PLA Basic Refill Filament (1kg), Preis pro kg/Spule.",
-      "sources": [
-        "3djake"
-      ],
+      "sources": null,
       "extra_urls": [],
       "search_query": "Elegoo PLA Basic Refill",
       "use_web_search": false,
-      "grocery_stores": [],
+      "grocery_stores": null,
       "include_match_mode": "all"
     },
     {
       "id": "elegoo_pla_basic",
       "name": "Elegoo PLA Basic",
       "query": "Elegoo PLA Basic 1.75mm",
-      "category": "3d-printing",
+      "category": "3d-druck",
       "enabled": true,
       "min_price": 5.0,
       "target_price": 12.0,
@@ -229,14 +193,38 @@
         "250g"
       ],
       "llm_hint": "Nur Elegoo PLA Basic Filament (1kg, normale Spule, kein Refill).",
-      "sources": [
-        "3djake"
-      ],
+      "sources": null,
       "extra_urls": [],
       "search_query": "Elegoo PLA Basic",
       "use_web_search": false,
-      "grocery_stores": [],
+      "grocery_stores": null,
       "include_match_mode": "all"
     }
-  ]
+  ],
+  "categories": {
+    "nahrung": {
+      "sources": [],
+      "grocery_stores": [
+        "volg",
+        "denner",
+        "aldi",
+        "lidl",
+        "migros",
+        "coop"
+      ]
+    },
+    "werkzeug": {
+      "sources": [
+        "toppreise",
+        "brack"
+      ],
+      "grocery_stores": []
+    },
+    "3d-druck": {
+      "sources": [
+        "3djake"
+      ],
+      "grocery_stores": []
+    }
+  }
 }

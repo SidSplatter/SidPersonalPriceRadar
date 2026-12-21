@@ -566,11 +566,12 @@ def main() -> None:
                 total_errors += 1
 
         # Quelle A: swissgroceries-mcp (CH-Supermärkte/Wochenaktionen)
-        if watch.grocery_stores:
+        grocery_stores = config.resolve_grocery_stores(watch)
+        if grocery_stores:
             try:
                 mcp_offers, mcp_statuses = grocery_mcp.query_grocery_offers_detailed(
                     watch.effective_search_query(),
-                    watch.grocery_stores,
+                    grocery_stores,
                 )
                 for offer in mcp_offers:
                     offers.append(("grocery_mcp", offer))
@@ -586,7 +587,7 @@ def main() -> None:
             except Exception as exc:
                 log.warning("[%s] grocery_mcp fehlgeschlagen: %s", watch.id, exc)
                 total_errors += 1
-                for chain in watch.grocery_stores:
+                for chain in grocery_stores:
                     sr = source_results.setdefault(chain, {"ok": 0, "fail": 0, "errors": []})
                     sr["fail"] += 1
                     sr["errors"].append(str(exc)[:300])
