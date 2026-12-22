@@ -1,0 +1,11 @@
+[Unit]
+Description=Price Radar wöchentlicher Wartungs-/Backup-Timer
+
+[Timer]
+OnCalendar=Sun *-*-* 09:00:00
+RandomizedDelaySec=300
+Persistent=true
+Unit=price-agent-maintenance.service
+
+[Install]
+WantedBy=timers.target

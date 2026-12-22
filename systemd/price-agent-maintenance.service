@@ -1,0 +1,15 @@
+[Unit]
+Description=Price Radar Wartung/Backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/price-agent
+EnvironmentFile=/opt/price-agent/.env
+ExecStart=/opt/price-agent/venv/bin/python /opt/price-agent/maintenance.py
+Nice=10
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

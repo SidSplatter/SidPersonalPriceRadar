@@ -24,6 +24,7 @@ CONFIG_PATH = BASE_DIR / "config.json"
 CUSTOM_WATCHES_PATH = BASE_DIR / "custom_watches.json"
 VENV_PYTHON = str(BASE_DIR / "venv" / "bin" / "python")
 MAIN_PY = str(BASE_DIR / "main.py")
+MAINTENANCE_PY = str(BASE_DIR / "maintenance.py")
 POLL_TIMEOUT = 30
 GUIDE_TIMEOUT_S = 10 * 60
 FORCE_REPLY = {"force_reply": True, "selective": True, "input_field_placeholder": "z. B. 5.50"}
@@ -1193,6 +1194,9 @@ def handle_text_message(token: str, chat_id: str, user_id: str, msg: dict) -> No
                 log.error("/status fehlgeschlagen: %s", exc)
                 send_message(token, chat_id, f"Status konnte nicht gelesen werden: {exc}")
             return
+        if is_command(text, "/backup"):
+            handle_backup_command(token, chat_id)
+            return
         if is_command(text, "/add"):
             handle_add_command(token, chat_id, user_id, text)
             return
@@ -1353,6 +1357,24 @@ def build_status_message() -> str:
                     lines.append(f"⚠️ {sid}: FEHLER x{s['consecutive_failures'] or 0} ({err})")
         else:
             lines.append("Quellen: noch keine Statusdaten")
+
+        # Wartung / Backup
+        try:
+            mrow = conn.execute(
+                """SELECT name FROM sqlite_master WHERE type='table' AND name='maintenance_status'"""
+            ).fetchone()
+            if mrow:
+                m = conn.execute(
+                    """SELECT last_run_at, last_status, last_backup_file, last_mcp_status FROM maintenance_status WHERE id=1"""
+                ).fetchone()
+                if m and m["last_run_at"]:
+                    st = "OK" if m["last_status"] == "ok" else "FEHLER"
+                    lines.append("")
+                    lines.append(f"Backup: {st} ({m['last_run_at']}) {m['last_backup_file'] or ''}".strip())
+                    if m["last_mcp_status"]:
+                        lines.append(f"MCP: {m['last_mcp_status']}")
+        except Exception:
+            pass
     finally:
         conn.close()
 
@@ -1360,6 +1382,44 @@ def build_status_message() -> str:
     if len(text) > 3900:
         text = text[:3897] + "..."
     return text
+
+
+def handle_backup_command(token: str, chat_id: str) -> None:
+    if BACKUP_RUNNING.is_set():
+        send_message(token, chat_id, "Ein Backup/Wartungslauf läuft bereits. Bitte warten.")
+        return
+    BACKUP_RUNNING.set()
+    def _run():
+        try:
+            send_message(token, chat_id, "🛠️ Wartung/Backup gestartet...")
+            cmd = [VENV_PYTHON, MAINTENANCE_PY]
+            result = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, timeout=900)
+            out = (result.stdout or "").strip()
+            status = "ok"
+            msg = ""
+            for line in reversed(out.splitlines()):
+                line=line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        payload=json.loads(line)
+                        status = "ok" if payload.get("ok") else "fehler"
+                        msg = payload.get("backup_file") or payload.get("message") or ""
+                        break
+                    except Exception:
+                        pass
+            if result.returncode != 0 and status == "ok":
+                status = "fehler"
+            if status == "ok":
+                send_message(token, chat_id, f"✅ Wartung/Backup abgeschlossen. {msg}".strip())
+            else:
+                err = (result.stderr or result.stdout or "")[-300:]
+                send_message(token, chat_id, f"⚠️ Wartung/Backup mit Fehler beendet. {msg}\n{err[:300]}".strip())
+        except Exception as exc:
+            log.error("/backup fehlgeschlagen: %s", exc)
+            send_message(token, chat_id, f"⚠️ /backup fehlgeschlagen: {exc}")
+        finally:
+            BACKUP_RUNNING.clear()
+    threading.Thread(target=_run, daemon=True, name="price-agent-backup").start()
 
 
 def run_search(token: str, chat_id: str, ignore_cooldown: bool, running: threading.Event) -> None:
@@ -1402,6 +1462,7 @@ def run_search(token: str, chat_id: str, ignore_cooldown: bool, running: threadi
 
 
 RUNNING = threading.Event()
+BACKUP_RUNNING = threading.Event()
 
 BOT_COMMANDS = [
     {"group": "Preise & Suche", "command": "price", "description": "Ad-hoc Preisabfrage", "usage": "/price <Produkt>", "example": "/price nahrung Rivella Rot"},
@@ -1414,6 +1475,7 @@ BOT_COMMANDS = [
     {"group": "Produkte verwalten", "command": "list", "description": "Aktive Watches anzeigen", "usage": "/list", "example": "/list"},
     {"group": "Produkte verwalten", "command": "remove", "description": "Custom Watch entfernen", "usage": "/remove", "example": "/remove"},
     {"group": "System & Hilfe", "command": "status", "description": "Lauf- und Quellenstatus", "usage": "/status", "example": "/status"},
+    {"group": "System & Hilfe", "command": "backup", "description": "Backup/Wartung jetzt starten", "usage": "/backup", "example": "/backup"},
     {"group": "System & Hilfe", "command": "cancel", "description": "Aktive Eingabe abbrechen", "usage": "/cancel", "example": "/cancel"},
     {"group": "System & Hilfe", "command": "help", "description": "Diese Hilfe anzeigen", "usage": "/help", "example": "/help"},
 ]

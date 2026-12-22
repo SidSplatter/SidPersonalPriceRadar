@@ -57,58 +57,6 @@
       "include_match_mode": "all"
     },
     {
-      "id": "akkuschrauber_makita",
-      "name": "Makita 18V Akkuschrauber",
-      "query": "Makita DDF484Z",
-      "category": "werkzeug",
-      "enabled": true,
-      "min_price": 0,
-      "target_price": 130.0,
-      "unit": "piece",
-      "include_keywords": [
-        "DDF484"
-      ],
-      "exclude_keywords": [
-        "Defekt",
-        "Gebraucht",
-        "Koffer ohne"
-      ],
-      "llm_hint": "Nur neue Makita DDF484Z (oder DDF484) Angebote in CHF, keine Defekt-/Gebrauchtware.",
-      "sources": null,
-      "extra_urls": [
-        "https://www.preispirat.ch/?s=Makita"
-      ],
-      "use_web_search": false,
-      "search_query": "Makita DDF484Z",
-      "grocery_stores": null,
-      "include_match_mode": "all"
-    },
-    {
-      "id": "coca_cola",
-      "name": "Coca-Cola Aktion",
-      "query": "Coca Cola 1.5L",
-      "category": "nahrung",
-      "enabled": true,
-      "min_price": 0,
-      "target_price": 1.1,
-      "unit": "l",
-      "include_keywords": [
-        "Coca-Cola",
-        "Coca Cola"
-      ],
-      "exclude_keywords": [
-        "Zero",
-        "Light"
-      ],
-      "llm_hint": "Nur reguläre Coca-Cola (kein Zero/Light). Preis pro Flasche/Liter beachten.",
-      "sources": null,
-      "extra_urls": [],
-      "search_query": "Coca Cola",
-      "use_web_search": false,
-      "grocery_stores": null,
-      "include_match_mode": "any"
-    },
-    {
       "id": "knutwiler_schnitzwasser",
       "name": "Knutwiler Schnitzwasser",
       "query": "Knutwiler Schnitzwasser",

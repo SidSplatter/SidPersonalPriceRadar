@@ -27,7 +27,7 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
 5. **Normierung & Filter (Pi):** Preisberechnungen (`CHF/kg`, `CHF/l`, `CHF/m`, `CHF/Stück`) erfolgen **ausschliesslich in Python** (`normalize_price`), niemals durch das LLM. `include_keywords` (mit `include_match_mode: all|any`), `exclude_keywords`, `min_price` und `enabled` werden in Python ausgewertet. Kategorie-Defaults (`categories.*.sources`/`grocery_stores`) werden pro Watch vererbt; explizite Watch-Listen überschreiben. Transiente Gemini-503/Serverfehler werden in `extract_from_url()` bis 3× mit Backoff (3s/6s) wiederholt. Ad-hoc-Modus (`--adhoc-query`) nutzt dieselben Quellen/Retry-Logik, filtert Preise <= 0, sortiert nach normiertem Preis und schreibt keine `sent_alerts`/`custom_watches` (optional keine `price_history`).
 6. **Persistenz & Anti-Spam (Pi):** Alle gefundenen Preise landen in SQLite (`price_history`). Vor einem Telegram-Versand wird ein SHA-256-Hash (`shop|product_name|price_chf`) gegen `sent_alerts` und `alert_cooldown_days` geprüft (Shop/Produktname werden dafür alphanumerisch normalisiert). Mit `--ignore-cooldown` kann die Cooldown-Prüfung für einen manuellen Lauf übersprungen werden (Alerts werden erneut gesendet, `last_notified_at` wird aktualisiert). Alte `price_history`-Einträge werden automatisch nach `history_retention_days` bereinigt. Pro Lauf/Quelle werden Statusdaten in `run_history` und `source_status` gespeichert. `watch_overrides` (Pause/Mute/Zielpreis) werden beim Laden angewendet; muted Watches überspringen Benachrichtigungen (ausser `--ignore-cooldown`).
 7. **Benachrichtigung (Pi):** Versand als HTML-formatierte Nachricht per `httpx` an die Telegram Bot API. Treffer werden pro Watch gebündelt (sortiert nach normiertem Preis), mit historischem Tiefstpreis-Hinweis (`🔥 Neuer Tiefstpreis!`) bei neuem Rekord. `sent_alerts` wird erst nach erfolgreichem Versand aktualisiert; lange Nachrichten werden am 4096-Zeichen-Limit sauber gesplittet. Jeder Alarm enthält Inline-Buttons (`🛒 Gekauft / Pausieren`, `🔕 14 Tage stumm`) die `watch_overrides` setzen. Bei komplettem Quellen-Ausfall sendet `main.py` eine ⚠️ Quellen-Warnung (24h-Cooldown pro Quelle).
-8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`, `/status` liest Lauf-/Quellenstatus direkt aus `prices.db`. `/add <Freitext>` parst per Gemini (`gemini-3.5-flash-lite`) einen Watch-Draft (mit Vorschau/Inline-Buttons), `/addguide` führt deterministisch durch Kategorie/Name/Preis/Einheit. `/list` zeigt aktive Watches (Config+Custom), `/remove` entfernt Einträge aus `custom_watches.json` per Inline-Button. `/history <Suchbegriff>` zeigt 90-Tage-Min/Max/Ø/aktuell + Sparkline (ohne Begriff: Watch-Auswahl). `/edit` ändert den Zielpreis per Inline-Auswahl + Force-Reply. `/cancel` bricht aktive Eingaben ab. `/price <Produkt>` startet eine Ad-hoc-Preissuche (Kategorie per 1. Wort oder Inline-Button) via `main.py --adhoc-query ... --adhoc-category ... --adhoc-json` und kann Treffer per Button als Watch speichern. Alarm-Buttons und /edit schreiben `watch_overrides` (Pause/Mute/Zielpreis). Alle Befehle/Callbacks sind auf `TELEGRAM_CHAT_ID` beschränkt; während einer laufenden Suche werden weitere Suchbefehle abgewiesen.
+8. **Telegram-Bot-Listener (Pi, optional):** `bot_listener.py` pollt per `httpx` (Long Polling) Telegram-Updates und reagiert nur auf Befehle aus `TELEGRAM_CHAT_ID`. `/search` startet `main.py` normal, `/searchnew` startet `main.py --ignore-cooldown`, `/status` liest Lauf-/Quellenstatus direkt aus `prices.db`. `/backup` startet Backup/Wartung manuell. `/add <Freitext>` parst per Gemini (`gemini-3.5-flash-lite`) einen Watch-Draft (mit Vorschau/Inline-Buttons), `/addguide` führt deterministisch durch Kategorie/Name/Preis/Einheit. `/list` zeigt aktive Watches (Config+Custom), `/remove` entfernt Einträge aus `custom_watches.json` per Inline-Button. `/history <Suchbegriff>` zeigt 90-Tage-Min/Max/Ø/aktuell + Sparkline (ohne Begriff: Watch-Auswahl). `/edit` ändert den Zielpreis per Inline-Auswahl + Force-Reply. `/cancel` bricht aktive Eingaben ab. `/price <Produkt>` startet eine Ad-hoc-Preissuche (Kategorie per 1. Wort oder Inline-Button) via `main.py --adhoc-query ... --adhoc-category ... --adhoc-json` und kann Treffer per Button als Watch speichern. Alarm-Buttons und /edit schreiben `watch_overrides` (Pause/Mute/Zielpreis). Alle Befehle/Callbacks sind auf `TELEGRAM_CHAT_ID` beschränkt; während einer laufenden Suche werden weitere Suchbefehle abgewiesen.
 
 ---
 
@@ -61,6 +61,7 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
      --exclude '.env' --exclude 'logs/' \
      --exclude 'mcp-groceries/' --exclude 'node_modules/' \
      --exclude 'custom_watches.json' \
+     --exclude 'backups/' --exclude 'maintenance_status.json' \
      ./ raspi-preisagent:/opt/price-agent/
    ```
 
@@ -91,6 +92,16 @@ ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 
 ---
 
+## 6a. Backup & Wartung
+
+- **Skript:** `maintenance.py` (stdlib + `httpx`) erstellt konsistenten SQLite-Snapshot via `sqlite3.Connection.backup()`, packt `prices.db`-Snapshot + `config.json` + optional `custom_watches.json` als ZIP nach `/opt/price-agent/backups/price-agent-backup-YYYY-MM-DD.zip`. **`.env` wird nie ins ZIP gepackt.**
+- **Rotation:** lokal nur die neuesten 4 ZIPs behalten.
+- **Checks:** `PRAGMA integrity_check` auf Snapshot, DB-Grösse + Anzahl `price_history`/`sent_alerts`, freier Speicher auf `/` (Warnung bei <15% oder <1GB), read-only Update-Check für `swissgroceries-mcp` (npm/git erkannt, kein Auto-Update).
+- **Telegram:** ZIP per `sendDocument` an `TELEGRAM_BACKUP_CHAT_ID` (Fallback `TELEGRAM_CHAT_ID`) mit kompakter HTML-Caption (Zeit, DB, Integrity, SD frei, MCP-Status). Einzelne Check-Fehler stoppen das Backup nicht.
+- **Status:** letzter Lauf wird in `prices.db` (`maintenance_status`) und `maintenance_status.json` gespeichert; `/status` zeigt Backup-Zeile + MCP-Hinweis. `/backup` startet `maintenance.py` manuell (mit Lock).
+- **Timer:** `price-agent-maintenance.timer` (Sonntag 09:00:00, `RandomizedDelaySec=300`, `Persistent=true`) → `price-agent-maintenance.service`.
+- **2-Minuten-Restore:** Service stoppen → ZIP entpacken → `prices.db`/`config.json`/`custom_watches.json` nach `/opt/price-agent/` zurückkopieren → Rechte prüfen (`.env` bleibt separat) → Service starten.
+
 ## 7. Bereits erledigte Schritte
 [x] DietPi (64-Bit) auf Raspberry Pi 3B+ aufgesetzt
 [x] Git-Repository lokal auf dem Laptop angelegt
@@ -117,11 +128,15 @@ ssh raspi-preisagent "journalctl -u price-agent-bot.service -n 30 --no-pager"
 /opt/price-agent/
 ├── venv/           # Isolierte Python-Umgebung
 ├── mcp-groceries/  # Node-Installation swissgroceries-mcp (Quelle A, nicht per rsync löschen)
+├── backups/        # Lokale Backup-ZIPs (nicht per rsync löschen)
 ├── systemd/        # systemd-Units (Repo-Vorlagen)
 │   ├── price-agent.service
 │   ├── price-agent.timer
-│   └── price-agent-bot.service
+│   ├── price-agent-bot.service
+│   ├── price-agent-maintenance.service
+│   └── price-agent-maintenance.timer
 ├── main.py         # Hauptskript (Fetcher, LLM-Extraktion, SQLite, Telegram)
+├── maintenance.py  # Wöchentliches Backup/Wartung (ZIP + Telegram + Checks)
 ├── models.py       # Pydantic-Schema (Config v2 + Offer-Modelle)
 ├── grocery_mcp.py  # MCP-Bridge zu swissgroceries-mcp (Quelle A)
 ├── bot_listener.py # Telegram-Long-Polling für /search und /searchnew
