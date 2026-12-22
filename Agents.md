@@ -50,7 +50,8 @@ Der Agent trennt die lokale Datenbeschaffung/Logik auf dem Raspberry Pi von der 
 ## 4. Arbeitsregeln (Laptop -> Raspi)
 1. **Einzige Wahrheitsquelle:** Code-Änderungen ausschliesslich hier im lokalen Git-Repo vornehmen – niemals ungetrackt direkt auf dem Raspi editieren.
 2. **Vor dem ersten Deploy:** Einmalig per SSH den aktuellen Stand auf dem Raspi mit dem lokalen Repo vergleichen (dry-run), da bisher Dateien manuell übertragen wurden.
-3. **Sync / Deploy-Befehl:**
+3. **Telegram-Befehle:** Bei jedem neuen oder geänderten Telegram-Befehl muss `BOT_COMMANDS` in `bot_listener.py` zwingend mitgepflegt werden, damit `/help` und das Telegram-Befehlsmenü (`setMyCommands`) immer aktuell bleiben.
+4. **Sync / Deploy-Befehl:**
    ```bash
    rsync -avz --delete \
      --exclude '.git' \

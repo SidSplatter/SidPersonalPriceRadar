@@ -1218,6 +1218,10 @@ def handle_text_message(token: str, chat_id: str, user_id: str, msg: dict) -> No
         return
 
     # Commands
+    if text.strip() == "?" or is_command(text, "/help"):
+        send_message(token, chat_id, build_help_message(), parse_mode="HTML")
+        return
+
     if is_command(text, "/status"):
         try:
             send_message(token, chat_id, build_status_message())
@@ -1372,6 +1376,49 @@ def run_search(token: str, chat_id: str, ignore_cooldown: bool, running: threadi
 
 RUNNING = threading.Event()
 
+BOT_COMMANDS = [
+    {"group": "Preise & Suche", "command": "price", "description": "Ad-hoc Preisabfrage", "usage": "/price <Produkt>", "example": "/price nahrung Rivella Rot"},
+    {"group": "Preise & Suche", "command": "history", "description": "Preisverlauf (90 Tage)", "usage": "/history [Produkt]", "example": "/history Rivella"},
+    {"group": "Preise & Suche", "command": "search", "description": "Normale Suche jetzt starten", "usage": "/search", "example": "/search"},
+    {"group": "Preise & Suche", "command": "searchnew", "description": "Suche inkl. Cooldown-Treffern", "usage": "/searchnew", "example": "/searchnew"},
+    {"group": "Produkte verwalten", "command": "add", "description": "Watch per Freitext anlegen", "usage": "/add <Text>", "example": "/add Ovomaltine 500g max 5.50"},
+    {"group": "Produkte verwalten", "command": "addguide", "description": "Watch gefuehrt anlegen", "usage": "/addguide", "example": "/addguide"},
+    {"group": "Produkte verwalten", "command": "edit", "description": "Zielpreis aendern", "usage": "/edit", "example": "/edit"},
+    {"group": "Produkte verwalten", "command": "list", "description": "Aktive Watches anzeigen", "usage": "/list", "example": "/list"},
+    {"group": "Produkte verwalten", "command": "remove", "description": "Custom Watch entfernen", "usage": "/remove", "example": "/remove"},
+    {"group": "System & Hilfe", "command": "status", "description": "Lauf- und Quellenstatus", "usage": "/status", "example": "/status"},
+    {"group": "System & Hilfe", "command": "help", "description": "Diese Hilfe anzeigen", "usage": "/help", "example": "/help"},
+]
+
+
+def register_bot_commands(token: str) -> None:
+    commands = [{"command": c["command"], "description": c["description"][:256]} for c in BOT_COMMANDS if c.get("command")]
+    try:
+        tg_api(token, "setMyCommands", {"commands": commands})
+        log.info("Telegram setMyCommands erfolgreich (%d Befehle).", len(commands))
+    except Exception as exc:
+        log.warning("setMyCommands fehlgeschlagen: %s", exc)
+
+
+def build_help_message() -> str:
+    lines = ["<b>🤖 Price Radar Hilfe</b>", "Verfügbare Befehle (auch per Telegram-Menü /):", ""]
+    groups = ["Preise & Suche", "Produkte verwalten", "System & Hilfe"]
+    for group in groups:
+        items = [c for c in BOT_COMMANDS if c.get("group") == group]
+        if not items:
+            continue
+        lines.append(f"<b>{html_escape(group)}</b>")
+        for c in items:
+            usage = html_escape(c.get("usage") or f"/{c['command']}")
+            desc = html_escape(c.get("description", ""))
+            lines.append(f"• <code>{usage}</code> — {desc}")
+        lines.append("")
+    lines.append("<b>Hinweise</b>")
+    lines.append("• <code>/?</code> zeigt diese Hilfe ebenfalls an.")
+    lines.append("• Beispiel: <code>/add Ovomaltine 500g max 5.50</code>")
+    lines.append("• Beispiel: <code>/price nahrung Rivella Rot</code>")
+    return "\n".join(lines).strip()
+
 
 def main() -> None:
     load_env(ENV_PATH)
@@ -1401,6 +1448,7 @@ def main() -> None:
     except Exception as exc:
         log.warning("Konnte alte Updates nicht verwerfen: %s", exc)
 
+    register_bot_commands(token)
     log.info("Bot-Listener gestartet (Chat-ID: %s).", allowed_chat_id)
 
     while True:
