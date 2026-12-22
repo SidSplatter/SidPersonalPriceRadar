@@ -1,8 +1,6 @@
 # SidPersonalPriceRadar
 a price radar for things i like to buy cheap
 
-## Now this project is continued with AI
-
 ## TODO / Geplante Erweiterungen
 
 ### Paket 2: Schlauere Auswertungen (SQLite besser nutzen)
@@ -50,3 +48,5 @@ der Telegram Bot hat die Möglichkeit Kommandos entegeen zu nehmen:
 /price - Aktuellen Preis für ein Produkt spontan suchen (z. B. /price Rivella Rot)
 /hilfe - Hilfe
 /? - Auch Hilfe
+
+## Erstellt und gepflegt mit AI
