@@ -696,36 +696,9 @@ def main() -> None:
         log.error("Fehlende Umgebungsvariablen in .env (GEMINI_API_KEY / TELEGRAM_*).")
         return
 
-    raw_config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-
-    # Optionale per Telegram hinzugefügte Watches laden und mergen
-    custom_watches: list[dict] = []
-    if CUSTOM_WATCHES_PATH.exists():
-        try:
-            raw_custom = json.loads(CUSTOM_WATCHES_PATH.read_text(encoding="utf-8"))
-            if isinstance(raw_custom, dict):
-                custom_watches = raw_custom.get("watches", []) or []
-            elif isinstance(raw_custom, list):
-                custom_watches = raw_custom
-            if not isinstance(custom_watches, list):
-                log.warning("custom_watches.json hat ungültiges Format (watches-Liste erwartet).")
-                custom_watches = []
-        except Exception as exc:
-            log.warning("custom_watches.json konnte nicht geladen werden: %s", exc)
-            custom_watches = []
-
+    from watch_store import load_merged_config
+    raw_config, _config_watches, custom_watches = load_merged_config(strict_custom=False)
     if custom_watches:
-        merged: list[dict] = list(raw_config.get("watches", []) or [])
-        by_id = {w.get("id"): i for i, w in enumerate(merged) if isinstance(w, dict) and w.get("id")}
-        for cw in custom_watches:
-            if not isinstance(cw, dict):
-                continue
-            cid = cw.get("id")
-            if cid and cid in by_id:
-                merged[by_id[cid]] = cw  # custom überschreibt
-            else:
-                merged.append(cw)
-        raw_config["watches"] = merged
         log.info("%d custom watch(es) aus custom_watches.json geladen.", len(custom_watches))
 
     config = AppConfig.model_validate(raw_config)
