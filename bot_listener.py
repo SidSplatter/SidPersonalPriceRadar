@@ -733,6 +733,144 @@ def handle_edit_command(token: str, chat_id: str, user_id: str) -> None:
     send_message(token, chat_id, "✏️ Zielpreis für welchen Watch ändern?", reply_markup=json.dumps(make_inline_keyboard(rows)))
 
 
+def _unit_from_qty_unit(qty_unit: str) -> str:
+    u = (qty_unit or "").lower()
+    if u in ("kg", "g"):
+        return "kg"
+    if u in ("l", "ml"):
+        return "l"
+    if u in ("m", "cm", "mm"):
+        return "m"
+    return "piece"
+
+
+def _build_adhoc_draft(query: str, category: str, results: list[dict]) -> dict:
+    existing_ids = {w.get("id") for w in load_all_watches() if w.get("id")}
+    name = query.strip()[:80] or "Ad-hoc Watch"
+    # derive unit/keywords from top result when possible
+    top = results[0] if results else {}
+    unit = _unit_from_qty_unit(str(top.get("normalized_unit") or top.get("quantity_unit") or "piece"))
+    return {
+        "id": unique_watch_id(name, existing_ids),
+        "name": name,
+        "query": name,
+        "category": (category or "nahrung").strip().lower(),
+        "enabled": True,
+        "min_price": 0.0,
+        "target_price": float(top.get("normalized_price") or top.get("price_chf") or 1.0),
+        "unit": unit,
+        "include_keywords": guess_keywords(name),
+        "include_match_mode": "all",
+        "exclude_keywords": [],
+        "llm_hint": "",
+        "sources": None,
+        "grocery_stores": None,
+        "extra_urls": [],
+        "search_query": None,
+        "use_web_search": False,
+    }
+
+
+def format_adhoc_results(query: str, category: str, results: list[dict]) -> str:
+    lines = [f"🔎 <b>Ad-hoc Preise: {html_escape(query)}</b>", f"<i>Kategorie: {html_escape(category)} | Top {min(len(results),8)} Treffer</i>"]
+    if not results:
+        lines.append("")
+        lines.append("Keine gültigen Preise gefunden.")
+        return "\n".join(lines)
+    for r in results[:8]:
+        price = float(r.get("price_chf") or 0)
+        np = float(r.get("normalized_price") or price)
+        nu = r.get("normalized_unit") or r.get("quantity_unit") or ""
+        lines.append("")
+        lines.append(f"• <b>{html_escape(str(r.get('product_name','')))}</b>")
+        lines.append(f"  Shop: {html_escape(str(r.get('shop','')))}")
+        lines.append(f"  Preis: <b>CHF {price:.2f}</b> (CHF {np:.2f} / {html_escape(str(nu))})")
+        url = r.get("url")
+        if url:
+            lines.append(f"  <a href=\"{html_escape(str(url))}\">Link</a>")
+    text = "\n".join(lines)
+    if len(text) > 3800:
+        text = text[:3797] + "..."
+    return text
+
+
+def run_adhoc_price_search(token: str, chat_id: str, user_id: str, query: str, category: str, running: threading.Event) -> None:
+    try:
+        send_message(token, chat_id, f"🔎 Suche aktuelle Preise für: {query} ({category}) ...")
+        cmd = [VENV_PYTHON, MAIN_PY, "--adhoc-query", query, "--adhoc-category", category, "--adhoc-json"]
+        try:
+            result = subprocess.run(cmd, cwd=str(BASE_DIR), capture_output=True, text=True, timeout=900)
+        except Exception as exc:
+            send_message(token, chat_id, f"⚠️ /price fehlgeschlagen: {exc}")
+            return
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "")[-500:]
+            log.error("/price main.py Fehler: %s", err)
+            send_message(token, chat_id, f"⚠️ /price fehlgeschlagen.\n{err[:300]}")
+            return
+        # parse last JSON line
+        payload = None
+        for line in reversed((result.stdout or "").splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    payload = json.loads(line)
+                    break
+                except Exception:
+                    continue
+        if not payload or not payload.get("ok"):
+            err = (payload or {}).get("error") or "Unbekannter Fehler"
+            send_message(token, chat_id, f"⚠️ /price fehlgeschlagen: {html_escape(str(err))}")
+            return
+        results = payload.get("results") or []
+        text = format_adhoc_results(query, category, results)
+        draft = _build_adhoc_draft(query, category, results)
+        set_state(user_id, {"mode": "price_result", "draft": draft, "query": query, "category": category})
+        kb = make_inline_keyboard([[{"text": "🔔 Als Watch überwachen", "callback_data": "price:watch"}], [{"text": "❌ Schliessen", "callback_data": "price:cancel"}]])
+        send_message(token, chat_id, text, reply_markup=json.dumps(kb), parse_mode="HTML")
+    finally:
+        running.clear()
+
+
+def start_adhoc_price_search(token: str, chat_id: str, user_id: str, query: str, category: str) -> None:
+    if RUNNING.is_set():
+        send_message(token, chat_id, "Eine Suche läuft bereits. Bitte warten.")
+        return
+    RUNNING.set()
+    thread = threading.Thread(target=run_adhoc_price_search, args=(token, chat_id, user_id, query, category, RUNNING), daemon=True, name="price-agent-adhoc")
+    thread.start()
+
+
+def handle_price_command(token: str, chat_id: str, user_id: str, text: str) -> None:
+    args = command_args(text, "/price")
+    if not args:
+        send_message(token, chat_id, "Nutze: /price <Produkt>\nBeispiel: /price Rivella Rot\nOder mit Kategorie: /price nahrung Rivella Rot")
+        return
+    cats = load_categories()
+    cat_keys = list(cats.keys())
+    cat_lookup = {k.lower(): k for k in cat_keys}
+    parts = args.split(None, 1)
+    first = parts[0].lower()
+    if first in cat_lookup and len(parts) > 1:
+        category = cat_lookup[first]
+        query = parts[1].strip()
+        start_adhoc_price_search(token, chat_id, user_id, query, category)
+        return
+    # no category given -> ask with buttons
+    query = args.strip()
+    rows = []
+    row = []
+    for k in cat_keys[:12]:
+        row.append({"text": k, "callback_data": f"price:cat:{k[:30]}"})
+        if len(row) == 2:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "❌ Abbrechen", "callback_data": "price:cancel"}])
+    set_state(user_id, {"mode": "price_pick_cat", "query": query})
+    send_message(token, chat_id, f"🔎 Kategorie für \"{query}\" wählen:", reply_markup=json.dumps(make_inline_keyboard(rows)))
+
+
 def handle_callback(token: str, chat_id: str, user_id: str, callback: dict) -> None:
     cb_id = callback.get("id")
     data = (callback.get("data") or "").strip()
@@ -965,6 +1103,51 @@ def handle_callback(token: str, chat_id: str, user_id: str, callback: dict) -> N
             send_message(token, chat_id, f"History konnte nicht geladen werden: {exc}")
         return
 
+    # PRICE
+    if data == "price:cancel":
+        clear_state(user_id)
+        answer_callback(token, cb_id, "Abgebrochen")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, (msg.get("text") or "❌ Abgebrochen.") + "\n\n❌ Geschlossen.")
+        return
+    if data.startswith("price:cat:"):
+        if not state or state.get("mode") != "price_pick_cat":
+            answer_callback(token, cb_id, "Keine aktive /price-Auswahl", show_alert=True)
+            return
+        category = data.split(":", 2)[2]
+        query = str(state.get("query") or "").strip()
+        clear_state(user_id)
+        answer_callback(token, cb_id, f"Kategorie: {category}")
+        if message_id:
+            edit_message_text(token, chat_id, message_id, f"🔎 Kategorie gewählt: {category}\nSuche: {query}")
+        start_adhoc_price_search(token, chat_id, user_id, query, category)
+        return
+    if data == "price:watch":
+        if not state or state.get("mode") != "price_result":
+            answer_callback(token, cb_id, "Keine aktive /price-Suche", show_alert=True)
+            return
+        draft = dict(state.get("draft") or {})
+        if not draft:
+            answer_callback(token, cb_id, "Kontext fehlt", show_alert=True)
+            return
+        state["mode"] = "price_watch_price"
+        state["draft"] = draft
+        set_state(user_id, state)
+        answer_callback(token, cb_id, "Zielpreis eingeben")
+        if message_id:
+            # remove button by editing markup only via message edit; keep text
+            try:
+                edit_message_text(token, chat_id, message_id, (msg.get("text") or ""), reply_markup=json.dumps({"inline_keyboard": []}))
+            except Exception:
+                pass
+        send_message(
+            token,
+            chat_id,
+            f"🔔 Zielpreis in CHF für \"{draft.get('name','')}\" eingeben (z. B. 5.50). Einheit: {draft.get('unit','piece')}",
+            reply_markup=json.dumps({"force_reply": True, "selective": True}),
+        )
+        return
+
     answer_callback(token, cb_id, "Unbekannte Aktion")
 
 
@@ -1015,6 +1198,25 @@ def handle_text_message(token: str, chat_id: str, user_id: str, msg: dict) -> No
             send_message(token, chat_id, f"Fehler beim Speichern: {exc}")
         return
 
+    if state and state.get("mode") == "price_watch_price":
+        price = parse_price(text)
+        if price is None:
+            send_message(token, chat_id, "Ungültiger Preis. Bitte Zahl > 0 eingeben (z. B. 5.50):", reply_markup=json.dumps({"force_reply": True, "selective": True}))
+            return
+        draft = dict(state.get("draft") or {})
+        if not draft:
+            clear_state(user_id)
+            send_message(token, chat_id, "❌ Ad-hoc Kontext abgelaufen. Bitte /price erneut ausführen.")
+            return
+        draft["target_price"] = float(price)
+        try:
+            clear_state(user_id)
+            save_watch_and_confirm(token, chat_id, None, draft)
+        except Exception as exc:
+            log.error("/price watch save fehlgeschlagen: %s", exc)
+            send_message(token, chat_id, f"Fehler beim Speichern: {exc}")
+        return
+
     # Commands
     if is_command(text, "/status"):
         try:
@@ -1041,6 +1243,9 @@ def handle_text_message(token: str, chat_id: str, user_id: str, msg: dict) -> No
         return
     if is_command(text, "/edit"):
         handle_edit_command(token, chat_id, user_id)
+        return
+    if is_command(text, "/price"):
+        handle_price_command(token, chat_id, user_id, text)
         return
 
     is_searchnew = is_command(text, "/searchnew")

@@ -556,6 +556,122 @@ def build_watch_alert_messages(
     return messages
 
 
+def run_adhoc_search(
+    config: AppConfig,
+    client: genai.Client,
+    model: str,
+    query: str,
+    category: str,
+) -> list[dict]:
+    """Ad-hoc Suche: nutzt Kategorie-Quellen, schreibt nichts in DB/Alerts."""
+    cat_key = (category or "").strip().lower()
+    # validate category exists (case-insensitive)
+    resolved_cat = None
+    for k in config.categories.keys():
+        if k.strip().lower() == cat_key:
+            resolved_cat = k
+            break
+    if resolved_cat is None:
+        # allow direct use but warn; create synthetic empty category
+        resolved_cat = cat_key or "general"
+
+    watch = WatchItem(
+        id=f"adhoc_{int(time.time())}",
+        name=query[:80],
+        query=query,
+        category=resolved_cat,
+        enabled=True,
+        min_price=0.0,
+        target_price=10**9,
+        unit="piece",
+        include_keywords=[],
+        include_match_mode="all",
+        exclude_keywords=[],
+        llm_hint="Ad-hoc Preissuche: finde passende aktuelle Angebote in der Schweiz.",
+        sources=None,
+        grocery_stores=None,
+        extra_urls=[],
+        search_query=query,
+        use_web_search=False,
+    )
+
+    offers: list[tuple[str, ExtractedOffer]] = []
+    # sources from category
+    for entry in config.resolve_urls(watch):
+        source_id = entry["source_id"]
+        url = entry["url"]
+        extracted, _err = extract_from_url(client, model, watch, url)
+        for offer in extracted:
+            offers.append((source_id, offer))
+        time.sleep(10)
+
+    grocery_stores = config.resolve_grocery_stores(watch)
+    if grocery_stores:
+        try:
+            mcp_offers, _statuses = grocery_mcp.query_grocery_offers_detailed(
+                watch.effective_search_query(),
+                grocery_stores,
+            )
+            for offer in mcp_offers:
+                offers.append(("grocery_mcp", offer))
+        except Exception as exc:
+            log.warning("[adhoc] grocery_mcp fehlgeschlagen: %s", exc)
+
+    # normalize/filter/sort
+    results: list[dict] = []
+    seen: set[str] = set()
+    q_tokens = [t.lower() for t in re.findall(r"[A-Za-zÀ-ÿ0-9]+", query) if len(t) >= 3]
+    for source_id, offer in offers:
+        if offer.price_chf is None or float(offer.price_chf) <= 0:
+            continue
+        hay = f"{offer.shop} {offer.product_name}".lower()
+        match_score = sum(1 for t in q_tokens if t in hay) if q_tokens else 0
+        # try to normalize into common units; prefer kg/l/piece if obvious
+        norm_price = None
+        norm_unit = None
+        for u in ("kg", "l", "piece", "m"):
+            np = normalize_price(offer.price_chf, offer.quantity_value, offer.quantity_unit, u)
+            if np is not None:
+                norm_price = np
+                norm_unit = u
+                break
+        if norm_price is None:
+            norm_price = float(offer.price_chf)
+            norm_unit = offer.quantity_unit or "piece"
+
+        dedupe = f"{_norm_hash_text(offer.shop)}|{_norm_hash_text(offer.product_name)}|{float(offer.price_chf):.2f}|{offer.url}"
+        if dedupe in seen:
+            continue
+        seen.add(dedupe)
+
+        results.append({
+            "shop": offer.shop,
+            "product_name": offer.product_name,
+            "price_chf": round(float(offer.price_chf), 2),
+            "quantity_value": offer.quantity_value,
+            "quantity_unit": offer.quantity_unit,
+            "normalized_price": round(float(norm_price), 2),
+            "normalized_unit": norm_unit,
+            "url": offer.url,
+            "source_id": source_id,
+            "_match_score": match_score,
+        })
+
+    # prefer token-matching results when available
+    if q_tokens:
+        matched = [r for r in results if r.get("_match_score", 0) > 0]
+        if matched:
+            results = matched
+
+    # sort: relevance desc, then normalized price asc, then total
+    units = {r["normalized_unit"] for r in results}
+    mixed_units = len(units) > 1
+    results.sort(key=lambda r: (-int(r.get("_match_score", 0)), r["price_chf"] if mixed_units else r["normalized_price"], r["price_chf"]))
+    for r in results:
+        r.pop("_match_score", None)
+    return results[:8]
+
+
 # --- Hauptablauf ---
 def main() -> None:
     parser = argparse.ArgumentParser(description="Price Radar Agent")
@@ -564,6 +680,9 @@ def main() -> None:
         action="store_true",
         help="Anti-Spam-Prüfung überspringen und Treffer erneut senden.",
     )
+    parser.add_argument("--adhoc-query", help="Ad-hoc Preissuche für einen Suchbegriff.")
+    parser.add_argument("--adhoc-category", default="", help="Kategorie für Ad-hoc Suche (aus config.json).")
+    parser.add_argument("--adhoc-json", action="store_true", help="Ad-hoc Ergebnis als JSON auf stdout ausgeben.")
     args = parser.parse_args()
     ignore_cooldown = args.ignore_cooldown
 
@@ -615,6 +734,43 @@ def main() -> None:
     cooldown_days = settings.alert_cooldown_days
 
     client = genai.Client(api_key=api_key)
+
+    # Ad-hoc Suche (kein DB-Schreiblauf, keine sent_alerts/custom_watches)
+    if args.adhoc_query:
+        query = str(args.adhoc_query).strip()
+        category = str(args.adhoc_category or "").strip().lower()
+        if not query:
+            print(json.dumps({"ok": False, "error": "Leerer Suchbegriff"}, ensure_ascii=False))
+            return
+        if not category:
+            # fallback: nahrung wenn vorhanden
+            category = "nahrung" if "nahrung" in {k.lower() for k in config.categories.keys()} else (next(iter(config.categories.keys()), "general"))
+        try:
+            results = run_adhoc_search(config, client, model, query, category)
+            payload = {"ok": True, "query": query, "category": category, "results": results}
+        except Exception as exc:
+            log.error("Ad-hoc Suche fehlgeschlagen: %s", exc)
+            payload = {"ok": False, "query": query, "category": category, "error": str(exc), "results": []}
+
+        if args.adhoc_json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            # Direktversand als einfache Nachricht
+            if not payload.get("ok"):
+                send_telegram(tg_token, tg_chat_id, f"⚠️ Ad-hoc Suche fehlgeschlagen: {html.escape(str(payload.get('error','')))}")
+            elif not payload.get("results"):
+                send_telegram(tg_token, tg_chat_id, f"🔎 Keine Treffer für <b>{html.escape(query)}</b> ({html.escape(category)})")
+            else:
+                lines = [f"🔎 <b>Ad-hoc Preise: {html.escape(query)}</b>", f"<i>Kategorie: {html.escape(category)}</i>"]
+                for r in payload["results"]:
+                    lines.append("")
+                    lines.append(f"• <b>{html.escape(str(r['product_name']))}</b>")
+                    lines.append(f"  Shop: {html.escape(str(r['shop']))} | Preis: <b>CHF {r['price_chf']:.2f}</b> (CHF {r['normalized_price']:.2f}/{html.escape(str(r['normalized_unit']))})")
+                    if r.get("url"):
+                        lines.append(f"  <a href=\"{html.escape(str(r['url']))}\">Link</a>")
+                send_telegram(tg_token, tg_chat_id, "\n".join(lines)[:4000])
+        return
+
     conn = sqlite3.connect(DB_PATH)
     init_db(conn)
     watch_overrides = load_watch_overrides(conn)

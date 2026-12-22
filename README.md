@@ -12,4 +12,5 @@ remove - Selbst hinzugefügte Produkte entfernen
 search - Sofortige Preissuche starten (nur neue Treffer)
 searchnew - Sofortige Preissuche inkl. bereits gemeldeter Treffer
 status - Status des letzten Laufs und Zustand der Quellen anzeigen
-/edit: aktive Watches als Inline-Buttons (mit aktuellem Zielpreis) → neuer Zielpreis pe
+/edit: aktive Watches als Inline-Buttons (mit aktuellem Zielpreis) → neuer Zielpreis
+price - Aktuellen Preis für ein Produkt spontan suchen (z. B. /price Rivella Rot)
